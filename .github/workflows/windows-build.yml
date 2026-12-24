@@ -61,11 +61,21 @@ jobs:
             win-libs-
 
       - name: Prepare libraries (Qt6, ffmpeg, openssl, zlib)
-        shell: cmd
+        shell: pwsh
         run: |
-          if exist Telegram\build\target del Telegram\build\target
-          call Telegram\build\prepare\win.bat
-          if errorlevel 1 exit /b 1
+          if (Test-Path 'Telegram\build\target') { Remove-Item 'Telegram\build\target' }
+          cmd /c "call Telegram\build\prepare\win.bat > prepare.log 2>&1"
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0 -and (Test-Path prepare.log)) {
+            "::error::prepare failed with exit code $rc"
+            Get-Content prepare.log |
+              Select-String -Pattern 'error|Error|FAILED|fatal' |
+              Select-Object -First 12 |
+              ForEach-Object { "::error::" + ($_.Line.Trim() -replace '\r','') }
+            Get-Content prepare.log -Tail 20 |
+              ForEach-Object { "::error::" + ($_ -replace '\r','') }
+          }
+          exit $rc
 
       - name: Save prepared libraries
         if: always()
@@ -85,11 +95,25 @@ jobs:
           if errorlevel 1 exit /b 1
 
       - name: Compile MawGram (Release)
-        shell: cmd
+        shell: pwsh
         run: |
-          cmake --build out --config Release --target Telegram -- /m /verbosity:minimal
-          if errorlevel 1 exit /b 1
-          if not exist out\Release\MawGram.exe exit /b 1
+          cmd /c "cmake --build out --config Release --target Telegram -- /m /verbosity:minimal > build.log 2>&1"
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0 -and (Test-Path build.log)) {
+            "::error::compilation failed with exit code $rc"
+            Get-Content build.log |
+              Select-String -Pattern ': error|error C[0-9]+|error LNK|fatal error' |
+              Select-Object -First 15 |
+              ForEach-Object { "::error::" + ($_.Line.Trim() -replace '\r','') }
+            Get-Content build.log -Tail 20 |
+              ForEach-Object { "::error::" + ($_ -replace '\r','') }
+            exit $rc
+          }
+          if (-not (Test-Path 'out\Release\MawGram.exe')) {
+            "::error::MawGram.exe was not produced"
+            exit 1
+          }
+          exit 0
 
       - name: Package MawGram-win64.zip
         shell: pwsh

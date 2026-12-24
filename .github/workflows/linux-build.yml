@@ -52,6 +52,7 @@ jobs:
           mkdir -p "$PWD/out" "$PWD/.ccache" "$PWD/.libs_dummy" "$PWD/.tg_owt_compat"
           HOST_UID="$(id -u)"
           HOST_GID="$(id -g)"
+          set +e
           docker run --rm --user root \
             -v "$PWD:/usr/src/tdesktop" \
             -v "$PWD/.ccache:/var/cache/ccache" \
@@ -110,7 +111,14 @@ jobs:
                 -DDESKTOP_APP_DISABLE_AUTOUPDATE=ON
               cmake --build /usr/src/tdesktop/out --config Release --target Telegram -- -j$(nproc)
               chown -R "$HOST_UID:$HOST_GID" /usr/src/tdesktop/out /var/cache/ccache || true
-            '
+            ' > build.log 2>&1
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "::error::the container build failed, error lines below"
+            grep -a -m 12 -E 'error:|CMake Error|undefined reference|No such file' build.log | cut -c1-800 | sed 's/^/::error::/' || true
+            tail -c 3000 build.log | cut -c1-800 | sed 's/^/::error::/' || true
+          fi
+          exit $rc
 
       - name: Save ccache
         if: always()
