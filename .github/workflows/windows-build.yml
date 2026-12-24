@@ -68,6 +68,9 @@ jobs:
           # PowerShell 7 on the runner cannot run Expand-Archive from the tdesktop
           # prepare script (ZipFileExtensions overload), use Windows PowerShell 5.1.
           $env:PATH = 'C:\Windows\System32\WindowsPowerShell\v1.0;' + $env:PATH
+          # PowerShell 7 on the runner cannot run Expand-Archive of the prepare
+          # script, extract the same jom.zip with bsdtar instead.
+          python -c "import pathlib; p = pathlib.Path('Telegram/build/prepare/prepare.py'); s = p.read_text(); s = s.replace('powershell -Command \"Expand-Archive ./jom.zip\"', 'tar -xf ./jom.zip'); p.write_text(s)"
           cmd /c "call Telegram\build\prepare\win.bat > prepare.log 2>&1"
           $rc = $LASTEXITCODE
           if ($rc -ne 0 -and (Test-Path prepare.log)) {
