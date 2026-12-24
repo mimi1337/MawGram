@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include <QtCore/QJsonArray>
+
 #include "base/object_ptr.h"
 #include "base/timer.h"
 #include "base/unique_qptr.h"
@@ -88,6 +90,7 @@ public:
 		not_null<UserData*> user;
 		QString command;
 		ChooseMethod method = ChooseMethod::ByEnter;
+		QString exdQuery;
 	};
 	using StickerChosen = FileChosen;
 	enum class Type {
@@ -182,11 +185,17 @@ private:
 	ChatData *_chat = nullptr;
 	UserData *_user = nullptr;
 	ChannelData *_channel = nullptr;
-	EmojiPtr _emoji;
+	EmojiPtr _emoji = nullptr;
 	uint64 _stickersSeed = 0;
 	Type _type = Type::Mentions;
 	QString _filter;
 	QString _exdSearchQuery;
+	QString _exdCommandQuery;
+	void exdShowCommands(const QJsonArray &commands);
+	QString _exdMentionField;
+	QString _exdMentionToken;
+	void exdApplyMentions(MentionRows &rows, const QJsonArray &ids);
+	void exdEndMentionSearch();
 	std::vector<not_null<UserData*>> _exdSearchUsers;
 	mtpRequestId _exdSearchRequestId = 0;
 	QRect _boundings;

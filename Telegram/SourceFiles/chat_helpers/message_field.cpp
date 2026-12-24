@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "chat_helpers/message_field.h"
 #include "extera/extera_config.h"
 #include "extera/exd_safety.h"
+#include "extera/maw_links.h"
 
 #include "history/history_widget.h"
 #include "history/history.h" // History::session
@@ -1660,7 +1661,24 @@ Ui::InputField::MimeDataHook WrappedMessageFieldMimeHook(
 			field->textCursor().insertText(text);
 			return true;
 		}
-		return originalHook ? originalHook(data, action) : false;
+		if (originalHook && originalHook(data, action)) {
+			return true;
+		}
+		if (!data->hasText()
+			|| data->hasImage()
+			|| data->hasHtml()
+			|| data->hasFormat(TextUtilities::TagsMimeType())
+			|| ranges::any_of(data->urls(), &QUrl::isLocalFile)) {
+			return false;
+		}
+		const auto text = data->text();
+		const auto clean = Maw::Links::CleanText(text);
+		if (clean == text) {
+			return false;
+		} else if (action == Ui::InputField::MimeAction::Insert) {
+			field->textCursor().insertText(clean);
+		}
+		return true;
 	};
 }
 

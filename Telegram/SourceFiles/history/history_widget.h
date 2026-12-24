@@ -1024,6 +1024,7 @@ private:
 	DragArea::Areas _attachDragAreas;
 
 	bool _nonEmptySelection = false;
+	bool _exdSelectionActive = false;
 
 	TextUpdateEvents _textUpdateEvents = (TextUpdateEvents() | TextUpdateEvent::SaveDraft | TextUpdateEvent::SendTyping);
 

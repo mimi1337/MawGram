@@ -8,6 +8,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/window_main_menu.h"
 #include "ui/wrap/padding_wrap.h"
 #include "extera/exd_md3.h"
+#include "extera/extera_plugins.h"
+#include "extera/maw_ghost.h"
 #include "extera/maw_glass.h"
 #include "extera/maw_litegram.h"
 #include "data/data_histories.h"
@@ -896,8 +898,7 @@ void MainMenu::setupMenu() {
 						}
 						for (const auto history : histories) {
 							if (history->unreadCount() > 0) {
-								Extera::AllowGhostRead(history->peer->id.value);
-								owner->histories().readInbox(history);
+								Maw::Ghost::ReadOnServer(history);
 							}
 							if (history->unreadMark()) {
 								owner->histories().changeDialogUnreadMark(history, false);
@@ -1004,10 +1005,13 @@ void MainMenu::setupMenu() {
 		tag("ghost");
 	}
 
-	Extera::Plugins::AddDrawerMenuItems([&](QString text, Fn<void()> handler) {
+	Extera::Plugins::AddDrawerMenuItems([&](
+			QString text,
+			Fn<void()> handler,
+			const style::icon *icon) {
 		const auto button = addAction(
 			rpl::single(std::move(text)),
-			{ &st::menuIconBotCommands });
+			{ icon ? icon : &st::menuIconBotCommands });
 		button->setClickedCallback(std::move(handler));
 		button->setProperty("exd_plugin_item", true);
 	});

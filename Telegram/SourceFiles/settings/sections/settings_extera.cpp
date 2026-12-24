@@ -15,7 +15,9 @@
 #include "extera/maw_video_bg.h"
 #include "extera/maw_optimization.h"
 #include "extera/maw_quick_chats_bar.h"
+#include "extera/maw_ghost.h"
 #include "extera/maw_litegram.h"
+#include "extera/maw_spy.h"
 #include "extera/maw_side_rail.h"
 #include "extera/maw_onboarding.h"
 #include "extera/exd_cats_on_composer.h"
@@ -3186,6 +3188,13 @@ void PartChats8(SectionBuilder &builder) {
 			u"exd_link_hint"_q,
 			tr::lng_exd_link_hint(),
 			{ u"link"_q, u"referral"_q, u"phishing"_q });
+		AddToggle(
+			builder,
+			u"maw_strip_tracking"_q,
+			tr::lng_maw_strip_tracking(),
+			{ u"link"_q, u"utm"_q, u"tracking"_q },
+			tr::lng_maw_strip_tracking_about(),
+			true);
 	});
 	AddAbout(builder, tr::lng_exd_safety_about());
 
@@ -3262,6 +3271,11 @@ void PartChats7(SectionBuilder &builder) {
 				{ u"pause_on_minimize_voice"_q, &tr::lng_extera_pause_voice },
 				{ u"pause_on_minimize_round"_q, &tr::lng_extera_pause_round },
 			});
+		AddToggle(
+			builder,
+			u"maw_pause_on_record"_q,
+			tr::lng_maw_pause_on_record(),
+			{ u"voice"_q, u"record"_q, u"music"_q });
 	});
 	AddAbout(builder, tr::lng_extera_auto_pause_about());
 }
@@ -3813,6 +3827,7 @@ void PartOther3(SectionBuilder &builder) {
 			.title = tr::lng_extera_export(),
 			.icon = { &st::exteraIconExport },
 			.onClick = [=] {
+				const auto weak = base::make_weak(controller);
 				FileDialog::GetWritePath(
 					Core::App().getFileDialogParent(),
 					tr::lng_extera_export(tr::now),
@@ -3822,8 +3837,10 @@ void PartOther3(SectionBuilder &builder) {
 						auto file = QFile(path);
 						if (file.open(QIODevice::WriteOnly)) {
 							file.write(Config().exportJson());
-							controller->showToast(
-								tr::lng_extera_exported(tr::now));
+							if (const auto strong = weak.get()) {
+								strong->showToast(
+									tr::lng_extera_exported(tr::now));
+							}
 						}
 					});
 			},
@@ -3833,6 +3850,7 @@ void PartOther3(SectionBuilder &builder) {
 			.title = tr::lng_extera_import(),
 			.icon = { &st::exteraIconImport },
 			.onClick = [=] {
+				const auto weak = base::make_weak(controller);
 				FileDialog::GetOpenPath(
 					Core::App().getFileDialogParent(),
 					tr::lng_extera_import(tr::now),
@@ -3845,9 +3863,12 @@ void PartOther3(SectionBuilder &builder) {
 								data = file.readAll();
 							}
 						}
-						controller->showToast(Config().importJson(data)
-							? tr::lng_extera_imported(tr::now)
-							: tr::lng_extera_import_failed(tr::now));
+						const auto imported = Config().importJson(data);
+						if (const auto strong = weak.get()) {
+							strong->showToast(imported
+								? tr::lng_extera_imported(tr::now)
+								: tr::lng_extera_import_failed(tr::now));
+						}
 					});
 			},
 		});
@@ -4684,16 +4705,19 @@ void PartPluginsEngineMain(SectionBuilder &builder) {
 			.title = tr::lng_exd_plugins_export(),
 			.icon = { &st::menuIconExport },
 			.onClick = [=] {
+				const auto weak = base::make_weak(controller);
 				FileDialog::GetFolder(
 					Core::App().getFileDialogParent(),
 					tr::lng_exd_plugins_export(tr::now),
 					QString(),
 					[=](QString &&folder) {
 						const auto count = Extera::Plugins::ExportAll(folder);
-						controller->showToast(tr::lng_exd_plugins_exported(
-							tr::now,
-							lt_count,
-							count));
+						if (const auto strong = weak.get()) {
+							strong->showToast(tr::lng_exd_plugins_exported(
+								tr::now,
+								lt_count,
+								count));
+						}
 					});
 			},
 		});
@@ -5197,6 +5221,39 @@ void PartAyuInner(SectionBuilder &builder) {
 			builder,
 			u"ayu_ghost_read_after"_q,
 			tr::lng_exd_ayu_ghost_read_after());
+		AddToggle(
+			builder,
+			u"ghost_schedule"_q,
+			tr::lng_maw_ghost_schedule(),
+			{ u"ghost"_q, u"scheduled"_q, u"online"_q },
+			tr::lng_maw_ghost_schedule_about(),
+			true);
+		AddToggle(
+			builder,
+			u"ghost_silent"_q,
+			tr::lng_maw_ghost_silent(),
+			{ u"ghost"_q, u"silent"_q });
+		AddToggle(
+			builder,
+			u"ghost_story_prompt"_q,
+			tr::lng_maw_ghost_story_prompt(),
+			{ u"ghost"_q, u"stories"_q });
+		const auto controller = builder.controller();
+		builder.addButton({
+			.id = u"extera/ghost_exceptions"_q,
+			.title = tr::lng_maw_ghost_exceptions(),
+			.st = &st::settingsButtonNoIcon,
+			.label = Maw::Ghost::ExceptionsCountValue(
+			) | rpl::map([](int count) {
+				return count ? QString::number(count) : QString();
+			}),
+			.onClick = [=] {
+				if (controller) {
+					Maw::Ghost::ShowExceptionsBox(controller);
+				}
+			},
+			.keywords = { u"ghost"_q, u"exceptions"_q },
+		});
 	});
 	AddAbout(builder, tr::lng_exd_ayu_ghost_about());
 
@@ -5208,6 +5265,23 @@ void PartAyuInner(SectionBuilder &builder) {
 			u"ayu_keep_deleted"_q,
 			tr::lng_exd_ayu_save_deleted(),
 			{ u"deleted"_q });
+		AddToggle(
+			builder,
+			u"maw_deleted_media"_q,
+			tr::lng_maw_spy_media(),
+			{ u"deleted"_q, u"media"_q, u"files"_q });
+		AddChoice(
+			builder,
+			u"maw_deleted_media_limit"_q,
+			tr::lng_maw_spy_media_limit,
+			{
+				&tr::lng_maw_spy_media_limit_10,
+				&tr::lng_maw_spy_media_limit_50,
+				&tr::lng_maw_spy_media_limit_200,
+				&tr::lng_maw_spy_media_limit_1024,
+				&tr::lng_maw_spy_media_limit_none,
+			},
+			{ u"deleted"_q, u"media"_q, u"size"_q });
 		AddToggle(
 			builder,
 			u"ayu_edit_history"_q,
@@ -5342,6 +5416,9 @@ void PartAyuInner(SectionBuilder &builder) {
 			.id = u"extera/ayu_clear_deleted"_q,
 			.title = tr::lng_exd_ayu_clear_deleted(),
 			.st = &st::settingsAttentionButton,
+			.label = (controller
+				? Maw::Spy::UsedSpaceText(&controller->session())
+				: rpl::producer<QString>()),
 			.onClick = [=] {
 				if (!controller) {
 					return;
@@ -5586,6 +5663,13 @@ void PartOtherSync(SectionBuilder &builder) {
 		return;
 	}
 	const auto session = &controller->session();
+	// Cloud requests may finish after the controller is already destroyed.
+	const auto toast = [weak = base::make_weak(controller)](
+			const QString &text) {
+		if (const auto strong = weak.get()) {
+			strong->showToast(text);
+		}
+	};
 	const auto local = std::make_shared<rpl::variable<QString>>(
 		ExdSyncDateText(Exd::SettingsSync::LocalDate()));
 	const auto cloud = std::make_shared<rpl::variable<QString>>(
@@ -5627,7 +5711,7 @@ void PartOtherSync(SectionBuilder &builder) {
 			.icon = { &st::exteraIconExport },
 			.onClick = [=] {
 				Exd::SettingsSync::Upload(session, [=](QString error) {
-					controller->showToast(error.isEmpty()
+					toast(error.isEmpty()
 						? tr::lng_exd_sync_uploaded(tr::now)
 						: ExdSyncError(error));
 					refresh();
@@ -5646,7 +5730,7 @@ void PartOtherSync(SectionBuilder &builder) {
 						close();
 						Exd::SettingsSync::Restore(session, [=](
 								QString error) {
-							controller->showToast(error.isEmpty()
+							toast(error.isEmpty()
 								? tr::lng_exd_sync_restored(tr::now)
 								: ExdSyncError(error));
 							refresh();
@@ -5668,7 +5752,7 @@ void PartOtherSync(SectionBuilder &builder) {
 						close();
 						Exd::SettingsSync::Clear(session, [=](
 								QString error) {
-							controller->showToast(error.isEmpty()
+							toast(error.isEmpty()
 								? tr::lng_exd_sync_cleared(tr::now)
 								: ExdSyncError(error));
 							refresh();

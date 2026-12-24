@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_common.h"
 #include "base/timer.h"
+#include "data/data_audio_msg_id.h"
 #include "history/view/controls/compose_controls_common.h"
 #include "media/audio/media_audio_capture_common.h"
 #include "ui/controls/round_video_recorder.h"
@@ -161,6 +162,8 @@ private:
 	[[nodiscard]] bool hasDuration() const;
 
 	void finish();
+	void pauseMusic();
+	void resumeMusic();
 
 	void activeAnimate(bool active);
 	[[nodiscard]] float64 showAnimationRatio() const;
@@ -231,6 +234,7 @@ private:
 	rpl::lifetime _videoCapturerLifetime;
 	bool _recordingVideo = false;
 	bool _fullRecord = false;
+	AudioMsgId _musicPaused;
 
 	const style::font &_cancelFont;
 

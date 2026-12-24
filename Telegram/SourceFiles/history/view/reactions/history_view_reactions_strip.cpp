@@ -531,6 +531,8 @@ bool Strip::onlyMainEmojiVisible() const {
 }
 
 Ui::ImageSubrect Strip::validateEmoji(int frameIndex, float64 scale) {
+	Expects(frameIndex >= 0 && frameIndex < kFramesCount);
+
 	const auto area = _inner.size();
 	const auto size = int(base::SafeRound(_finalSize * scale));
 	const auto result = Ui::ImageSubrect{

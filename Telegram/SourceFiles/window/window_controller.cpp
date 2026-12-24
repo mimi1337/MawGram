@@ -7,7 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/window_controller.h"
 
+#include "extera/extera_config.h"
 #include "extera/maw_bass_sounds.h"
+#include "extera/maw_ghost.h"
 
 #include "api/api_updates.h"
 #include "core/application.h"
@@ -34,6 +36,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/themes/window_theme_editor.h"
 #include "ui/boxes/confirm_box.h"
 #include "data/components/promo_suggestions.h"
+#include "data/data_peer.h"
+#include "data/data_session.h"
+#include "data/data_stories.h"
+#include "data/data_story.h"
 #include "data/data_thread.h"
 #include "settings/settings_common.h"
 #include "wallet/wallet_panel.h"
@@ -662,6 +668,42 @@ Window::Columns &Controller::columns() const {
 }
 
 void Controller::openInMediaView(Media::View::OpenRequest &&request) {
+	const auto story = request.story();
+	if (story && Maw::Ghost::PromptBeforeStory(story)) {
+		const auto shared = std::make_shared<Media::View::OpenRequest>(
+			std::move(request));
+		const auto session = base::make_weak(&story->session());
+		const auto id = story->fullId();
+		const auto open = crl::guard(this, [=] {
+			// The story may expire while the question is shown.
+			const auto strong = session.get();
+			if (strong && strong->data().stories().lookup(id)) {
+				_openInMediaViewRequests.fire_copy(*shared);
+			}
+		});
+		show(Ui::MakeConfirmBox({
+			.text = tr::lng_maw_ghost_story_text(
+				tr::now,
+				lt_name,
+				story->peer()->name()),
+			.confirmed = [=](Fn<void()> close) {
+				Extera::Config::Instance().setBool(
+					u"ghost_stories"_q,
+					true);
+				close();
+				open();
+			},
+			.cancelled = [=](Fn<void()> close) {
+				close();
+				open();
+			},
+			.confirmText = tr::lng_maw_ghost_story_hide(),
+			.cancelText = tr::lng_maw_ghost_story_open(),
+			.title = tr::lng_maw_ghost_story_prompt(),
+			.strictCancel = true,
+		}));
+		return;
+	}
 	_openInMediaViewRequests.fire(std::move(request));
 }
 

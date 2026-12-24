@@ -1,4 +1,6 @@
 #include "extera/extera_plugins.h"
+#include "extera/extera_badges.h"
+#include "extera/exd_crash_log.h"
 #include "extera/extera_menu.h"
 #include "extera/extera_plugins_ui.h"
 
@@ -10,6 +12,7 @@
 #include "api/api_common.h"
 #include "api/api_editing.h"
 #include "api/api_text_entities.h"
+#include "api/api_updates.h"
 #include "apiwrap.h"
 #include "base/call_delayed.h"
 #include "base/random.h"
@@ -30,6 +33,9 @@
 #include "extera/exd_plugin_webview.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "history/view/history_view_element.h"
+#include "media/audio/media_audio_capture.h"
+#include "core/core_settings.h"
 #include "lang/lang_keys.h"
 #include "lang/lang_instance.h"
 #include "main/main_session.h"
@@ -38,6 +44,15 @@
 #include "mtproto/mtp_instance.h"
 #include "mtproto/mtproto_auth_key.h"
 #include "base/unixtime.h"
+#include "ui/widgets/fields/input_field.h"
+#include "extera/extera_update.h"
+#include <QtWidgets/QApplication>
+#include <QtGui/QTextDocument>
+#include <QtGui/QTextCursor>
+#include <QtCore/QThread>
+#include <QtCore/QSemaphore>
+#include <memory>
+#include <QtCore/QCoreApplication>
 #include "storage/localimageloader.h"
 #include "storage/storage_media_prepare.h"
 #include "settings.h"
@@ -66,14 +81,28 @@
 #include "history/history_item_components.h"
 #include "data/data_photo.h"
 #include "data/data_chat_filters.h"
+#include "data/data_premium_limits.h"
 #include "data/data_folder.h"
+#include "data/data_forum_topic.h"
+#include "data/data_drafts.h"
+#include "media/clip/media_clip_reader.h"
+#include "media/clip/media_clip_ffmpeg.h"
+#include "core/file_location.h"
+#include "media/audio/media_audio_track.h"
+#include "ui/widgets/popup_menu.h"
+#include "ui/style/style_core.h"
+#include "ui/chat/attach/attach_prepare.h"
+#include "data/stickers/data_stickers.h"
+#include "data/stickers/data_stickers_set.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <thread>
@@ -105,6 +134,8 @@ struct ComposeField {
 	QPointer<QObject> guard;
 	Fn<QString()> get;
 	Fn<void(const QString&, bool)> set;
+	Fn<QJsonObject()> state;
+	Fn<bool(const QString&, int64)> action;
 };
 
 std::vector<ComposeField> &ComposeFields() {
@@ -136,16 +167,29 @@ std::vector<ComposeField> &ComposeFields() {
 
 namespace {
 
+struct PlaybackSnapshot {
+    uint64 document = 0;
+    FullMsgId context;
+    int64 tick = -1;
+    bool paused = false;
+    bool stopped = true;
+};
+
 struct State {
+	PlaybackSnapshot playback[2];
 	bool started = false;
 	bool deferred = false;
 	bool forceStart = false;
 	bool available = false;
+	bool interpreterTried = false;
 	QString error;
 	PyThreadState *mainThread = nullptr;
 	PyObject *dispatch = nullptr;
 	rpl::event_stream<> listChanges;
 	rpl::event_stream<QString> settingsChanges;
+	rpl::event_stream<QJsonObject> mentionUpdates;
+	rpl::event_stream<QJsonObject> viewerCommands;
+	rpl::event_stream<> filterTabsChanges;
 	bool eventInFlight = false;
 	bool intentInFlight = false;
 	bool urlInFlight = false;
@@ -160,6 +204,10 @@ struct State {
 };
 
 constexpr auto kHangTimeout = crl::time(10000);
+constexpr auto kMarkerStarting = "1";
+constexpr auto kMarkerRunning = "2";
+constexpr auto kMainThreadWait = crl::time(3000);
+constexpr auto kMainThreadPluginWait = crl::time(700);
 constexpr auto kRecentMessagesLimit = 500;
 constexpr auto kUiHookAvatarCacheLimit = 256;
 constexpr auto kServiceUserId = 777000;
@@ -169,6 +217,7 @@ std::deque<std::pair<TimeId, QString>> LoginCodes;
 std::atomic<crl::time> CallStarted = 0;
 std::atomic<bool> HangReported = false;
 std::atomic<bool> WatchdogRunning = false;
+std::atomic<bool> Finished = false;
 
 State &Instance() {
 	static auto result = State();
@@ -181,8 +230,10 @@ std::atomic<int64> CurrentDialog = 0;
 class Gil final {
 public:
 	Gil() : _state(PyGILState_Ensure()) {
+		Exd::CrashLog::EnterPython();
 	}
 	~Gil() {
+		Exd::CrashLog::LeavePython();
 		PyGILState_Release(_state);
 	}
 
@@ -190,6 +241,63 @@ private:
 	PyGILState_STATE _state;
 
 };
+
+[[nodiscard]] bool IsMainThread() {
+	const auto application = QCoreApplication::instance();
+	return application
+		&& (QThread::currentThread() == application->thread());
+}
+
+// Plugins call native methods from their own threads as well, while
+// sessions, widgets and requests can be used only from the main one.
+//
+// The wait is limited, because the main thread itself may be waiting
+// for this plugin thread. In that case the method is still called later,
+// so it must not capture anything by reference.
+template <typename Result, typename Method>
+[[nodiscard]] Result OnMain(Result fallback, Method method) {
+	if (IsMainThread()) {
+		return method();
+	} else if (Finished) {
+		return fallback;
+	}
+	struct Shared {
+		std::mutex mutex;
+		std::condition_variable ready;
+		std::optional<Result> result;
+	};
+	const auto shared = std::make_shared<Shared>();
+	crl::on_main([=] {
+		auto result = method();
+		const auto lock = std::unique_lock(shared->mutex);
+		shared->result = std::move(result);
+		shared->ready.notify_one();
+	});
+	auto result = std::optional<Result>();
+	Py_BEGIN_ALLOW_THREADS
+	{
+		const auto started = crl::now();
+		auto lock = std::unique_lock(shared->mutex);
+		while (!shared->result && !Finished) {
+			const auto now = crl::now();
+			const auto inPlugin = CallStarted.load();
+			if ((now - started > kMainThreadWait)
+				|| (inPlugin
+					&& (now - started > kMainThreadPluginWait)
+					&& (now - inPlugin > kMainThreadPluginWait))) {
+				break;
+			}
+			shared->ready.wait_for(lock, std::chrono::milliseconds(100));
+		}
+		result = std::move(shared->result);
+	}
+	Py_END_ALLOW_THREADS
+	if (!result) {
+		LOG(("Plugins Warning: main thread is busy, a call was skipped"));
+		return fallback;
+	}
+	return std::move(*result);
+}
 
 [[nodiscard]] QString RuntimePath() {
 #ifdef Q_OS_WIN
@@ -200,7 +308,6 @@ private:
 		? resources
 		: (cExeDir() + u"python/"_q);
 #else
-	// Linux / generic Unix: check local candidates where extera_host.py might reside
 	const auto localToExe = cExeDir() + u"python/"_q;
 	if (QFile::exists(localToExe + u"extera/extera_host.py"_q)) {
 		return localToExe;
@@ -234,6 +341,20 @@ private:
 
 [[nodiscard]] QString StartMarkerPath() {
 	return DataPath() + u"starting.lock"_q;
+}
+
+void WriteStartMarker(const char *stage) {
+	auto marker = QFile(StartMarkerPath());
+	if (marker.open(QIODevice::WriteOnly)) {
+		marker.write(stage);
+	}
+}
+
+// The process died while the plugins were starting, with or without a report.
+[[nodiscard]] bool StoppedWhileStarting() {
+	auto marker = QFile(StartMarkerPath());
+	return marker.open(QIODevice::ReadOnly)
+		&& (marker.readAll().trimmed() != kMarkerRunning);
 }
 
 [[nodiscard]] QString HangMarkerPath() {
@@ -1054,7 +1175,14 @@ PyObject *NativeSbxCreateBuiltin(PyObject *self, PyObject *args) {
 	lastChecked = now;
 	const auto dir = QDir(DataPath() + u"plugins"_q);
 	cached = dir.exists() && !dir.entryList(
-		QStringList{ u"*.py"_q, u"*.plugin"_q },
+		QStringList{
+			u"*.py"_q,
+			u"*.plugin"_q,
+			u"*.elyx"_q,
+			u"*.eaf"_q,
+			u"*.elyx.zip"_q,
+			u"*.eaf.zip"_q,
+		},
 		QDir::Files).isEmpty();
 	return cached;
 }
@@ -1533,6 +1661,26 @@ PyObject *NativeWebviewClose(PyObject *self, PyObject *args) {
 base::flat_set<QString> UiHooks;
 int UiHooksGeneration = 1;
 
+PyObject *NativeBadgeInfo(PyObject *self, PyObject *args) {
+	long long dialogId = 0;
+	if (!PyArg_ParseTuple(args, "L", &dialogId)) {
+		return nullptr;
+	}
+	const auto bytes = OnMain(QByteArray(), [=] {
+		const auto controller = ActiveController();
+		const auto peer = controller
+			? ResolveDialog(&controller->session(), dialogId)
+			: nullptr;
+		const auto emoji = peer ? Extera::BadgeEmoji(peer) : 0;
+		return emoji
+			? (QString::number(emoji)
+				+ u"|"_q
+				+ Extera::BadgeCustomText(peer)).toUtf8()
+			: QByteArray();
+	});
+	return PyUnicode_FromString(bytes.constData());
+}
+
 PyObject *NativeSetUiHooks(PyObject *self, PyObject *args) {
 	const char *payload = nullptr;
 	if (!PyArg_ParseTuple(args, "s", &payload)) {
@@ -1544,11 +1692,16 @@ PyObject *NativeSetUiHooks(PyObject *self, PyObject *args) {
 	}
 	crl::on_main([kinds = std::move(kinds)]() mutable {
 		if (UiHooks != kinds) {
+			const auto refreshTabs = UiHooks.contains(u"filter_tab"_q)
+				|| kinds.contains(u"filter_tab"_q);
 			UiHooks = std::move(kinds);
 			++UiHooksGeneration;
 			notifyListChanged();
 			for (const auto widget : QApplication::topLevelWidgets()) {
 				widget->update();
+			}
+			if (refreshTabs) {
+				Instance().filterTabsChanges.fire({});
 			}
 		}
 	});
@@ -1572,7 +1725,7 @@ PyObject *NativeSetUiHooks(PyObject *self, PyObject *args) {
 	return result;
 }
 
-PyObject *NativeDialogsList(PyObject *self, PyObject *args) {
+[[nodiscard]] QByteArray DialogsListJson() {
 	auto list = QJsonArray();
 	if (const auto controller = ActiveController()) {
 		for (const auto &history : AllHistories(&controller->session())) {
@@ -1581,6 +1734,7 @@ PyObject *NativeDialogsList(PyObject *self, PyObject *args) {
 				{ u"id"_q, double(DialogId(history->peer)) },
 				{ u"name"_q, history->peer->name() },
 				{ u"unread"_q, history->unreadCount() },
+                { u"unread_mark"_q, history->unreadMark() },
 				{ u"pinned"_q, history->isPinnedDialog(FilterId()) },
 				{ u"folder_id"_q, history->folder() ? history->folder()->id() : 0 },
 				{ u"top_message"_q, last ? double(last->id.bare) : 0. },
@@ -1589,54 +1743,233 @@ PyObject *NativeDialogsList(PyObject *self, PyObject *args) {
 			});
 		}
 	}
-	const auto bytes = QJsonDocument(list).toJson(QJsonDocument::Compact);
+	return QJsonDocument(list).toJson(QJsonDocument::Compact);
+}
+
+PyObject *NativeDialogsList(PyObject *self, PyObject *args) {
+	const auto bytes = OnMain(QByteArray("[]"), DialogsListJson);
 	return Py_BuildValue("s", bytes.constData());
 }
 
+// Cursor offsets in the document count an inline emoji as one object.
+// Android exposes offsets in the expanded UTF-16 text instead.
+[[nodiscard]] int ComposeTextOffset(Ui::InputField *field, int position) {
+    return position <= 0 ? 0 : int(field->getTextWithTagsPart(0, position).text.size());
+}
+
+[[nodiscard]] int ComposeDocumentOffset(Ui::InputField *field, int offset) {
+    auto left = 0;
+    auto right = std::max(0, field->textCursor().document()->characterCount() - 1);
+    while (left < right) {
+        const auto middle = left + (right - left) / 2;
+        if (ComposeTextOffset(field, middle) < offset) {
+            left = middle + 1;
+        } else {
+            right = middle;
+        }
+    }
+    return left;
+}
+
 PyObject *NativeDialogFilters(PyObject *self, PyObject *args) {
+	const auto bytes = OnMain(QByteArray("[]"), [] {
 	auto list = QJsonArray();
 	if (const auto controller = ActiveController()) {
 		const auto session = &controller->session();
 		const auto histories = AllHistories(session);
-		for (const auto &filter : session->data().chatsFilters().list()) {
-			auto chats = QJsonArray();
-			if (filter.id()) {
-				for (const auto &history : histories) {
-					if (filter.contains(history)) {
-						chats.push_back(double(DialogId(history->peer)));
-					}
-				}
-			}
-			list.push_back(QJsonObject{
-				{ u"id"_q, double(filter.id()) },
-				{ u"title"_q, filter.title().text.text },
-				{ u"emoji"_q, filter.iconEmoji() },
-				{ u"chats"_q, chats },
-			});
+		const auto ids = [](const auto &entries) {
+            auto result = QJsonArray();
+            for (const auto &history : entries) {
+                result.push_back(double(DialogId(history->peer)));
+            }
+            return result;
+        };
+        const auto limit = 1 + Data::PremiumLimits(session).dialogFiltersCurrent();
+        for (const auto &filter : session->data().chatsFilters().list()) {
+            auto chats = QJsonArray();
+            for (const auto &history : histories) {
+                if (filter.id() ? filter.contains(history) : !history->folder()) {
+                    chats.push_back(double(DialogId(history->peer)));
+                }
+            }
+            using Flag = Data::ChatFilter::Flag;
+            const auto flags = filter.flags();
+            const auto rules = ((flags & Flag::Contacts) ? 1 : 0)
+                | ((flags & Flag::NonContacts) ? 2 : 0)
+                | ((flags & Flag::Groups) ? 4 : 0)
+                | ((flags & Flag::Channels) ? 8 : 0)
+                | ((flags & Flag::Bots) ? 16 : 0)
+                | ((flags & Flag::NoMuted) ? 32 : 0)
+                | ((flags & Flag::NoRead) ? 64 : 0)
+                | ((flags & Flag::NoArchived) ? 128 : 0);
+            list.push_back(QJsonObject{
+                { u"id"_q, double(filter.id()) },
+                { u"title"_q, filter.id() ? filter.title().text.text : tr::lng_filters_all(tr::now) },
+                { u"locked"_q, filter.id() != 0 && list.size() >= limit },
+                { u"selected"_q, controller->activeChatsFilterCurrent() == filter.id() },
+                { u"emoji"_q, filter.iconEmoji() },
+                { u"flags"_q, rules },
+                { u"chatlist"_q, filter.chatlist() },
+                { u"has_my_links"_q, filter.hasMyLinks() },
+                { u"color"_q, int(filter.colorIndex().value_or(255)) },
+                { u"always"_q, ids(filter.always()) },
+                { u"never"_q, ids(filter.never()) },
+                { u"pinned"_q, ids(filter.pinned()) },
+                { u"chats"_q, chats },
+            });
+        }
+    }
+    return QJsonDocument(list).toJson(QJsonDocument::Compact);
+	});
+	return Py_BuildValue("s", bytes.constData());
+}
+
+PyObject *NativeSelectDialogFilter(PyObject *, PyObject *args) {
+	int id = 0;
+	if (!PyArg_ParseTuple(args, "i", &id)) {
+		return nullptr;
+	}
+	crl::on_main([=] {
+		const auto controller = ActiveController();
+		if (!controller || controller->activeChatsFilterCurrent() == id) {
+			return;
 		}
-	}
-	const auto bytes = QJsonDocument(list).toJson(QJsonDocument::Compact);
+		const auto session = &controller->session();
+		const auto limit = 1 + Data::PremiumLimits(session).dialogFiltersCurrent();
+		auto position = 0;
+		for (const auto &filter : session->data().chatsFilters().list()) {
+			if (filter.id() == id) {
+				if (!id || position < limit) {
+					controller->setActiveChatsFilter(filter.id());
+				}
+				return;
+			}
+			++position;
+		}
+	});
+	return Py_BuildValue("");
+}
+
+PyObject *NativeComposeGet(PyObject *, PyObject *) {
+	const auto bytes = OnMain(QByteArray(), [] {
+		const auto field = ActiveComposeField();
+		return field ? field->get().toUtf8() : QByteArray();
+	});
 	return Py_BuildValue("s", bytes.constData());
 }
 
-PyObject *NativeComposeGet(PyObject *self, PyObject *args) {
-	const auto field = ActiveComposeField();
-	const auto text = field ? field->get() : QString();
-	return Py_BuildValue("s", text.toUtf8().constData());
+PyObject *NativeComposeInfo(PyObject *, PyObject *) {
+	const auto bytes = OnMain(QByteArray("[]"), [] {
+		auto list = QJsonArray();
+		for (const auto &field : ComposeFields()) {
+			const auto widget = qobject_cast<QWidget*>(field.guard.data());
+			auto info = widget ? field.state() : QJsonObject();
+			info.insert(u"alive"_q, bool(widget));
+			info.insert(u"visible"_q, widget && widget->isVisible());
+			info.insert(u"text"_q, widget ? field.get() : QString());
+			list.push_back(info);
+		}
+		return QJsonDocument(list).toJson(QJsonDocument::Compact);
+	});
+	return Py_BuildValue("s", bytes.constData());
 }
 
-PyObject *NativeComposeInfo(PyObject *self, PyObject *args) {
-	auto list = QJsonArray();
-	for (const auto &field : ComposeFields()) {
-		const auto widget = qobject_cast<QWidget*>(field.guard.data());
-		list.push_back(QJsonObject{
-			{ u"alive"_q, bool(field.guard) },
-			{ u"visible"_q, widget && widget->isVisible() },
-			{ u"text"_q, field.guard ? field.get() : QString() },
-		});
-	}
-	const auto bytes = QJsonDocument(list).toJson(QJsonDocument::Compact);
+PyObject *NativeComposeCursor(PyObject *, PyObject *) {
+	const auto bytes = OnMain(QByteArray("{}"), [=] {
+	    const auto entry = ActiveComposeField();
+	    const auto field = entry ? static_cast<Ui::InputField*>(entry->guard.data()) : nullptr;
+	    if (!field || !field->isVisible()) {
+	        return QByteArray("{}");
+	    }
+	    const auto cursor = field->textCursor();
+	    const auto focused = field->hasFocus()
+	        || (QApplication::focusWidget() && field->isAncestorOf(QApplication::focusWidget()));
+	    auto info = entry->state();
+	    info.insert(u"start"_q, ComposeTextOffset(field, cursor.selectionStart()));
+	    info.insert(u"end"_q, ComposeTextOffset(field, cursor.selectionEnd()));
+	    info.insert(u"focused"_q, focused);
+	    info.insert(u"hint"_q, field->accessibilityName());
+	    info.insert(u"visible"_q, true);
+	    return QJsonDocument(info).toJson(QJsonDocument::Compact);
+	});
 	return Py_BuildValue("s", bytes.constData());
+}
+
+PyObject *NativeComposeEdit(PyObject *, PyObject *args) {
+    const char *payload = nullptr;
+    if (!PyArg_ParseTuple(args, "s", &payload)) {
+        return nullptr;
+    }
+    const auto data = QJsonDocument::fromJson(QByteArray(payload)).object();
+    const auto op = data.value(u"op"_q).toString();
+    if (op != u"focus"_q && op != u"blur"_q && op != u"select"_q
+        && op != u"replace"_q && op != u"hint"_q
+        && op != u"reply"_q && op != u"hide_popup"_q && op != u"refresh_send"_q && op != u"submit"_q) {
+        return PyBool_FromLong(0);
+    }
+    const auto apply = [=] {
+        const auto entry = ActiveComposeField();
+        const auto field = entry ? static_cast<Ui::InputField*>(entry->guard.data()) : nullptr;
+        if (!field || !field->isVisible()) {
+            return false;
+        }
+        const auto dialog = data.value(u"dialog_id"_q).toDouble();
+        if (dialog && entry->state().value(u"dialog_id"_q).toDouble() != dialog) {
+            return false;
+        }
+        if (op == u"submit"_q) {
+            const auto expected = data.value(u"expected"_q).toString();
+            if (!dialog || !field->window()->isActiveWindow()
+                || expected.trimmed().isEmpty() || entry->get() != expected) {
+                return false;
+            }
+            const auto action = entry->action;
+            return action(op, 0);
+        }
+        if (op == u"reply"_q || op == u"hide_popup"_q || op == u"refresh_send"_q) {
+            return entry->action(op, int64(data.value(u"id"_q).toDouble()));
+        }
+        if (op == u"focus"_q) {
+            field->setFocus();
+        } else if (op == u"blur"_q) {
+            const auto focus = QApplication::focusWidget();
+            if (focus && (focus == field || field->isAncestorOf(focus))) {
+                focus->clearFocus();
+            }
+        } else if (op == u"hint"_q) {
+            field->setPlaceholder(rpl::single(data.value(u"text"_q).toString()));
+        } else {
+            const auto start = data.value(u"start"_q).toInt(-1);
+            const auto end = data.value(u"end"_q).toInt(-1);
+            const auto source = entry->get();
+            if (start < 0 || end < 0 || start > source.size() || end > source.size()
+                || (data.contains(u"expected"_q) && data.value(u"expected"_q).toString() != source)) {
+                return false;
+            }
+            auto cursor = field->textCursor();
+            cursor.setPosition(ComposeDocumentOffset(field, start));
+            cursor.setPosition(ComposeDocumentOffset(field, end), QTextCursor::KeepAnchor);
+            field->setTextCursor(cursor);
+            if (op == u"replace"_q) {
+                const auto text = data.value(u"text"_q).toString();
+                if (text.isEmpty()) {
+                    cursor.removeSelectedText();
+                } else {
+                    field->insertTag(text);
+                }
+            }
+        }
+        return true;
+    };
+    if (op == u"submit"_q) {
+        crl::on_main([=] { apply(); });
+        return PyBool_FromLong(1);
+    }
+    if (QThread::currentThread() == QCoreApplication::instance()->thread()) {
+        return PyBool_FromLong(apply());
+    }
+    crl::on_main([=] { apply(); });
+    return PyBool_FromLong(1);
 }
 
 PyObject *NativeComposeSet(PyObject *self, PyObject *args) {
@@ -1654,42 +1987,77 @@ PyObject *NativeComposeSet(PyObject *self, PyObject *args) {
 	return Py_BuildValue("");
 }
 
+PyObject *NativePlayerPlaylist(PyObject *, PyObject *) {
+	const auto bytes = OnMain(QByteArray("[]"), [=] {
+	    using Type = AudioMsgId::Type;
+	    const auto instance = Media::Player::instance();
+	    const auto type = instance->current(Type::Song).audio() ? Type::Song : Type::Voice;
+	    const auto document = instance->current(type).audio();
+	    auto list = QJsonArray();
+	    if (document) {
+	        const auto controller = ActiveController();
+	        if (controller && &controller->session() == &document->session()) {
+	            for (const auto &id : instance->loadedPlaylist(type)) {
+	                if (const auto item = document->session().data().message(id)) {
+	                    list.push_back(MessageToJson(item));
+	                }
+	            }
+	        }
+	    }
+		return QJsonDocument(list).toJson(QJsonDocument::Compact);
+	});
+	return Py_BuildValue("s", bytes.constData());
+}
+
 PyObject *NativePlayerState(PyObject *self, PyObject *args) {
-	using Type = AudioMsgId::Type;
-	auto info = QJsonObject();
-	const auto instance = Media::Player::instance();
-	for (const auto type : { Type::Song, Type::Voice }) {
-		const auto current = instance->current(type);
-		const auto document = current.audio();
-		if (!document) {
-			continue;
+	const auto bytes = OnMain(QByteArray("{}"), [=] {
+		using Type = AudioMsgId::Type;
+		const auto &settings = Core::App().settings();
+	    const auto repeat = settings.playerRepeatMode();
+	    const auto capture = Media::Capture::instance();
+	    auto info = QJsonObject{
+	        { u"recording"_q, capture && capture->started() },
+	        { u"shuffle"_q, settings.playerOrderMode() == Media::OrderMode::Shuffle },
+	        { u"repeat"_q, repeat == Media::RepeatMode::One ? 2 : repeat == Media::RepeatMode::All ? 1 : 0 },
+	        { u"voice_speed"_q, settings.voicePlaybackSpeed() },
+	        { u"audio_speed"_q, settings.audioPlaybackSpeed() },
+	    };
+	    const auto instance = Media::Player::instance();
+		for (const auto type : { Type::Song, Type::Voice }) {
+			const auto current = instance->current(type);
+			const auto document = current.audio();
+			if (!document) {
+				continue;
+			}
+			info.insert(u"loading"_q, document->loading());
+	        info.insert(u"download_progress"_q, document->progress());
+	        const auto state = instance->getState(type);
+			info.insert(u"type"_q, type == Type::Song ? u"song"_q : u"voice"_q);
+			info.insert(u"playing"_q, !Media::Player::IsStoppedOrStopping(state.state)
+				&& !Media::Player::IsPausedOrPausing(state.state));
+			info.insert(u"paused"_q, Media::Player::IsPausedOrPausing(state.state));
+			info.insert(u"position_ms"_q, state.frequency
+				? double(state.position * 1000 / state.frequency)
+				: 0.);
+			info.insert(u"duration_ms"_q, state.frequency
+				? double(state.length * 1000 / state.frequency)
+				: double(document->duration()));
+			info.insert(u"has_next"_q, instance->nextAvailable(type));
+			info.insert(u"has_prev"_q, instance->previousAvailable(type));
+			if (const auto song = document->song()) {
+				info.insert(u"title"_q, song->title);
+				info.insert(u"performer"_q, song->performer);
+			}
+			info.insert(u"file_name"_q, document->filename());
+			info.insert(u"document_id"_q, QString::number(document->id));
+			const auto session = &document->session();
+			if (const auto item = session->data().message(current.contextId())) {
+				info.insert(u"message"_q, MessageToJson(item));
+			}
+			break;
 		}
-		const auto state = instance->getState(type);
-		info.insert(u"type"_q, type == Type::Song ? u"song"_q : u"voice"_q);
-		info.insert(u"playing"_q, !Media::Player::IsStoppedOrStopping(state.state)
-			&& !Media::Player::IsPausedOrPausing(state.state));
-		info.insert(u"paused"_q, Media::Player::IsPausedOrPausing(state.state));
-		info.insert(u"position_ms"_q, state.frequency
-			? double(state.position * 1000 / state.frequency)
-			: 0.);
-		info.insert(u"duration_ms"_q, state.frequency
-			? double(state.length * 1000 / state.frequency)
-			: double(document->duration()));
-		info.insert(u"has_next"_q, instance->nextAvailable(type));
-		info.insert(u"has_prev"_q, instance->previousAvailable(type));
-		if (const auto song = document->song()) {
-			info.insert(u"title"_q, song->title);
-			info.insert(u"performer"_q, song->performer);
-		}
-		info.insert(u"file_name"_q, document->filename());
-		info.insert(u"document_id"_q, QString::number(document->id));
-		const auto session = &document->session();
-		if (const auto item = session->data().message(current.contextId())) {
-			info.insert(u"message"_q, MessageToJson(item));
-		}
-		break;
-	}
-	const auto bytes = QJsonDocument(info).toJson(QJsonDocument::Compact);
+		return QJsonDocument(info).toJson(QJsonDocument::Compact);
+	});
 	return Py_BuildValue("s", bytes.constData());
 }
 
@@ -1759,6 +2127,19 @@ PyObject *NativePickPeers(PyObject *self, PyObject *args) {
 	return Py_BuildValue("");
 }
 
+PyObject *NativeMentionResults(PyObject *, PyObject *args) {
+	const char *text = nullptr;
+	if (!PyArg_ParseTuple(args, "s", &text)) {
+		return nullptr;
+	}
+	const auto payload = QJsonDocument::fromJson(QByteArray(text)).object();
+	if (!payload.value(u"token"_q).toString().isEmpty()
+		&& (payload.value(u"ids"_q).isArray() || payload.value(u"commands"_q).isArray())) {
+		crl::on_main([=] { Instance().mentionUpdates.fire_copy(payload); });
+	}
+	return Py_BuildValue("");
+}
+
 PyObject *NativeSettingsChanged(PyObject *self, PyObject *args) {
 	const char *id = nullptr;
 	if (!PyArg_ParseTuple(args, "s", &id)) {
@@ -1783,41 +2164,564 @@ PyObject *NativeOpenPluginSettings(PyObject *self, PyObject *args) {
 	return Py_BuildValue("");
 }
 
+PyObject *NativeInstallFile(PyObject *self, PyObject *args) {
+	const char *path = nullptr;
+	if (!PyArg_ParseTuple(args, "s", &path)) {
+		return nullptr;
+	}
+	const auto value = QString::fromUtf8(path);
+	crl::on_main([=] {
+		if (const auto controller = ActiveController()) {
+			if (QFile::exists(value)) {
+				ShowInstallBox(controller, value, false);
+			}
+		}
+	});
+	return Py_BuildValue("");
+}
+
 PyObject *NativePluginsChanged(PyObject *self, PyObject *args) {
 	crl::on_main([] { notifyListChanged(); });
 	return Py_BuildValue("");
 }
 
-PyObject *NativeCurrentPeer(PyObject *self, PyObject *args) {
-	if (const auto controller = ActiveController()) {
-		if (const auto peer = controller->activeChatCurrent().peer()) {
-			return PyLong_FromLongLong(DialogId(peer));
+PyObject *NativePeerByUsername(PyObject *self, PyObject *args) {
+	const char *name = nullptr;
+	if (!PyArg_ParseTuple(args, "s", &name)) {
+		return nullptr;
+	}
+	auto value = QString::fromUtf8(name).trimmed();
+	if (value.startsWith('@')) {
+		value = value.mid(1);
+	}
+	return PyLong_FromLongLong(OnMain(int64(0), [=] {
+		const auto controller = ActiveController();
+		const auto peer = controller
+			? controller->session().data().peerByUsername(value)
+			: nullptr;
+		return peer ? int64(DialogId(peer)) : int64(0);
+	}));
+}
+
+PyObject *NativeDownloadDocument(PyObject *self, PyObject *args) {
+	long long id = 0;
+	const char *path = nullptr;
+	if (!PyArg_ParseTuple(args, "Ls", &id, &path)) {
+		return nullptr;
+	}
+	const auto controller = ActiveController();
+	if (!controller || !id) {
+		return PyBool_FromLong(0);
+	}
+	const auto document = controller->session().data().document(
+		DocumentId(id));
+	if (document->isNull() || !document->size) {
+		return PyBool_FromLong(0);
+	}
+	const auto target = QString::fromUtf8(path);
+	crl::on_main([=] {
+		QDir().mkpath(QFileInfo(target).absolutePath());
+		document->save(Data::FileOrigin(), target);
+	});
+	return PyBool_FromLong(1);
+}
+
+PyObject *NativeDocumentProgress(PyObject *, PyObject *args) {
+    long long id = 0;
+    if (!PyArg_ParseTuple(args, "L", &id)) {
+        return nullptr;
+    }
+	struct Progress {
+		long long offset = 0;
+		long long size = 0;
+		bool loading = false;
+		bool cancelled = false;
+		bool valid = false;
+	};
+	const auto result = OnMain(Progress(), [=] {
+		const auto controller = ActiveController();
+		if (!controller || !id) {
+			return Progress();
+		}
+		const auto document = controller->session().data().document(DocumentId(id));
+		if (document->isNull()) {
+			return Progress();
+		}
+		return Progress{
+			static_cast<long long>(document->loadOffset()),
+			static_cast<long long>(document->size),
+			document->loading(),
+			document->cancelled(),
+			true,
+		};
+	});
+	if (!result.valid) {
+		return Py_BuildValue("");
+	}
+	return Py_BuildValue("(LLii)", result.offset, result.size,
+		int(result.loading), int(result.cancelled));
+}
+
+PyObject *NativeDocumentState(PyObject *self, PyObject *args) {
+	long long id = 0;
+	int cancel = 0;
+	if (!PyArg_ParseTuple(args, "L|i", &id, &cancel)) {
+		return nullptr;
+	}
+	const auto result = OnMain(0, [=] {
+		const auto controller = ActiveController();
+		if (!controller || !id) {
+			return 0;
+		}
+		const auto document = controller->session().data().document(DocumentId(id));
+		if (cancel) {
+			document->cancel();
+			return 0;
+		}
+		return document->loading() ? 1 : document->cancelled() ? 2 : 0;
+	});
+	return PyLong_FromLong(result);
+}
+
+PyObject *NativeComposeReply(PyObject *self, PyObject *args) {
+	const auto result = OnMain(0LL, []() -> long long {
+		if (const auto entry = ActiveComposeField()) {
+			const auto widget = qobject_cast<QWidget*>(entry->guard.data());
+			if (widget && widget->isVisible()) {
+				return entry->state().value(u"reply"_q).toInteger();
+			}
+		}
+		const auto controller = ActiveController();
+		if (!controller) {
+			return 0;
+		}
+		const auto key = controller->activeChatCurrent();
+		const auto history = key.history();
+		if (!history) {
+			return 0;
+		}
+		const auto topic = key.topic();
+		const auto root = topic ? topic->rootId() : MsgId();
+		if (const auto draft = history->localDraft(root, PeerId())) {
+			if (draft->reply.messageId.peer == history->peer->id) {
+				return draft->reply.messageId.msg.bare;
+			}
+		}
+		return 0;
+	});
+	return PyLong_FromLongLong(result);
+}
+
+PyObject *NativeMessageInfo(PyObject *self, PyObject *args) {
+	long long dialog = 0;
+	long long id = 0;
+	if (!PyArg_ParseTuple(args, "LL", &dialog, &id)) {
+		return nullptr;
+	}
+	const auto bytes = OnMain(QByteArray("{}"), [=] {
+		const auto controller = ActiveController();
+		const auto peer = controller
+			? ResolveDialog(&controller->session(), dialog)
+			: nullptr;
+		const auto item = peer
+			? controller->session().data().message(peer->id, MsgId(id))
+			: nullptr;
+		return item
+			? QJsonDocument(MessageToJson(item)).toJson(QJsonDocument::Compact)
+			: QByteArray("{}");
+	});
+	return Py_BuildValue("s", bytes.constData());
+}
+
+[[nodiscard]] base::flat_set<mtpRequestId> &PluginRequests();
+
+PyObject *NativeCancelRequest(PyObject *self, PyObject *args) {
+	long long id = 0;
+	if (!PyArg_ParseTuple(args, "L", &id)) {
+		return nullptr;
+	}
+	if (id > 0) {
+		crl::on_main([=] {
+			const auto request = mtpRequestId(id);
+			if (!PluginRequests().contains(request)) {
+				return;
+			}
+			PluginRequests().remove(request);
+			if (const auto controller = ActiveController()) {
+				controller->session().api().request(request).cancel();
+			}
+		});
+	}
+	return Py_BuildValue("");
+}
+
+[[nodiscard]] QJsonObject StickerSetToJson(not_null<Data::StickersSet*> set) {
+	auto documents = QJsonArray();
+	for (const auto document : set->stickers) {
+		const auto sticker = document->sticker();
+		documents.push_back(QJsonObject{
+			{ u"id"_q, QString::number(document->id) },
+			{ u"size"_q, double(document->size) },
+			{ u"mime"_q, document->mimeString() },
+			{ u"emoji"_q, sticker ? sticker->alt : QString() },
+		});
+	}
+	return QJsonObject{
+		{ u"id"_q, QString::number(set->id) },
+		{ u"access_hash"_q, QString::number(set->accessHash) },
+		{ u"title"_q, set->title },
+		{ u"short_name"_q, set->shortName },
+		{ u"count"_q, set->count },
+		{ u"documents"_q, documents },
+	};
+}
+
+PyObject *NativeStickerSet(PyObject *self, PyObject *args) {
+	const char *key = nullptr;
+	if (!PyArg_ParseTuple(args, "s", &key)) {
+		return nullptr;
+	}
+	const auto controller = ActiveController();
+	if (!controller) {
+		return Py_BuildValue("s", "{}");
+	}
+	const auto session = &controller->session();
+	const auto value = QString::fromUtf8(key).trimmed();
+	auto ok = false;
+	const auto id = value.toULongLong(&ok);
+	for (const auto &[setId, set] : session->data().stickers().sets()) {
+		const auto match = ok
+			? (setId == id)
+			: (set->shortName.compare(value, Qt::CaseInsensitive) == 0);
+		if (match && !set->stickers.empty()) {
+			return Py_BuildValue("s", QJsonDocument(StickerSetToJson(set.get())).toJson(
+				QJsonDocument::Compact).constData());
 		}
 	}
-	return PyLong_FromLongLong(CurrentDialog.load());
+	if (!ok && !value.isEmpty()) {
+		crl::on_main([=] {
+			if (const auto controller = ActiveController()) {
+				const auto session = &controller->session();
+				session->api().request(MTPmessages_GetStickerSet(
+					MTP_inputStickerSetShortName(MTP_string(value)),
+					MTP_int(0)
+				)).done([=](const MTPmessages_StickerSet &result) {
+					result.match([&](const MTPDmessages_stickerSet &data) {
+						session->data().stickers().feedSetFull(data);
+					}, [](const auto &) {
+					});
+				}).send();
+			}
+		});
+	}
+	return Py_BuildValue("s", "{}");
+}
+
+[[nodiscard]] std::map<int64, std::unique_ptr<::Media::Audio::Track>> &PluginTracks() {
+	static auto result = std::map<int64, std::unique_ptr<::Media::Audio::Track>>();
+	return result;
+}
+
+void RefreshPluginTrackState(int64 id);
+
+PyObject *NativeAudioPlay(PyObject *self, PyObject *args) {
+	long long id = 0;
+	const char *path = nullptr;
+	int loop = 0;
+	double volume = -1.;
+	if (!PyArg_ParseTuple(args, "Ls|id", &id, &path, &loop, &volume)) {
+		return nullptr;
+	}
+	const auto file = QString::fromUtf8(path);
+	if (!QFile::exists(file)) {
+		return PyBool_FromLong(0);
+	}
+	crl::on_main([=] {
+		auto &tracks = PluginTracks();
+		auto track = ::Media::Audio::Current().createTrack();
+		track->fillFromFile(file);
+		if (track->failed()) {
+			tracks.erase(id);
+			return;
+		}
+		if (loop) {
+			track->playInLoop(volume);
+		} else {
+			track->playOnce(volume);
+		}
+		tracks[id] = std::move(track);
+		RefreshPluginTrackState(id);
+	});
+	return PyBool_FromLong(1);
+}
+
+PyObject *NativeAudioStop(PyObject *self, PyObject *args) {
+	long long id = 0;
+	if (!PyArg_ParseTuple(args, "L", &id)) {
+		return nullptr;
+	}
+	crl::on_main([=] {
+		PluginTracks().erase(id);
+		RefreshPluginTrackState(id);
+	});
+	return Py_BuildValue("");
+}
+
+std::mutex PluginTrackStatesMutex;
+std::map<int64, QJsonObject> PluginTrackStates;
+
+void RefreshPluginTrackState(int64 id) {
+	auto &tracks = PluginTracks();
+	const auto i = tracks.find(id);
+	auto info = QJsonObject();
+	if (i != tracks.end()) {
+		i->second->updateState();
+		info = QJsonObject{
+			{ u"active"_q, i->second->isActive() },
+			{ u"failed"_q, i->second->failed() },
+			{ u"length_ms"_q, double(i->second->getLengthMs()) },
+		};
+	}
+	std::lock_guard lock(PluginTrackStatesMutex);
+	PluginTrackStates[id] = info;
+}
+
+PyObject *NativeAudioState(PyObject *self, PyObject *args) {
+	long long id = 0;
+	if (!PyArg_ParseTuple(args, "L", &id)) {
+		return nullptr;
+	}
+	auto info = QJsonObject();
+	{
+		std::lock_guard lock(PluginTrackStatesMutex);
+		const auto i = PluginTrackStates.find(id);
+		if (i != PluginTrackStates.end()) {
+			info = i->second;
+		}
+	}
+	crl::on_main([=] {
+		RefreshPluginTrackState(id);
+	});
+	return Py_BuildValue("s", QJsonDocument(info).toJson(
+		QJsonDocument::Compact).constData());
+}
+
+PyObject *NativeMediaViewShown(PyObject *self, PyObject *args) {
+	const auto shown = OnMain(false, [] {
+		return Core::App().exdMediaViewVisible();
+	});
+	return PyBool_FromLong(shown ? 1 : 0);
+}
+
+PyObject *NativeMediaViewAction(PyObject *, PyObject *args) {
+	const char *token = nullptr;
+	const char *action = nullptr;
+	auto value = 0;
+	if (!PyArg_ParseTuple(args, "ssi", &token, &action, &value)) {
+		return nullptr;
+	}
+	const auto data = QJsonObject{
+		{ u"token"_q, QString::fromUtf8(token) },
+		{ u"action"_q, QString::fromUtf8(action) },
+		{ u"value"_q, value },
+	};
+	crl::on_main([=] { Instance().viewerCommands.fire_copy(data); });
+	return Py_BuildValue("");
+}
+
+PyObject *NativeRecentStickers(PyObject *self, PyObject *args) {
+	const char *kind = nullptr;
+	if (!PyArg_ParseTuple(args, "s", &kind)) {
+		return nullptr;
+	}
+	const auto controller = ActiveController();
+	if (!controller) {
+		return Py_BuildValue("s", "[]");
+	}
+	const auto session = &controller->session();
+	auto &stickers = session->data().stickers();
+	const auto which = QString::fromUtf8(kind);
+	auto list = std::vector<not_null<DocumentData*>>();
+	if (which == u"gifs"_q) {
+		for (const auto document : stickers.savedGifs()) {
+			list.push_back(document);
+		}
+	} else {
+		const auto setId = (which == u"faved"_q)
+			? Data::Stickers::FavedSetId
+			: Data::Stickers::CloudRecentSetId;
+		const auto &sets = stickers.sets();
+		const auto i = sets.find(setId);
+		if (i != sets.end()) {
+			for (const auto document : i->second->stickers) {
+				list.push_back(document);
+			}
+		}
+		if (list.empty() && which != u"faved"_q) {
+			for (const auto &[document, index] : stickers.getRecentPack()) {
+				list.push_back(document);
+			}
+		}
+	}
+	if (list.empty()) {
+		const auto gifs = (which == u"gifs"_q);
+		crl::on_main(session, [=] {
+			if (gifs) {
+				session->api().updateSavedGifs();
+			} else {
+				session->api().updateStickers();
+			}
+		});
+	}
+	auto result = QJsonArray();
+	for (const auto document : list) {
+		const auto sticker = document->sticker();
+		result.push_back(QJsonObject{
+			{ u"id"_q, QString::number(document->id) },
+			{ u"size"_q, double(document->size) },
+			{ u"mime"_q, document->mimeString() },
+			{ u"emoji"_q, sticker ? sticker->alt : QString() },
+		});
+	}
+	return Py_BuildValue("s", QJsonDocument(result).toJson(
+		QJsonDocument::Compact).constData());
+}
+
+PyObject *NativeVideoFrame(PyObject *self, PyObject *args) {
+	const char *path = nullptr;
+	const char *frame = nullptr;
+	long long position = 0;
+	if (!PyArg_ParseTuple(args, "sLs", &path, &position, &frame)) {
+		return nullptr;
+	}
+	auto location = Core::FileLocation(QString::fromUtf8(path));
+	auto data = QByteArray();
+	auto reader = std::make_unique<::Media::Clip::internal::FFMpegReaderImplementation>(
+		&location,
+		&data);
+	auto start = crl::time(0);
+	using Mode = ::Media::Clip::internal::ReaderImplementation::Mode;
+	using ReadResult = ::Media::Clip::internal::ReaderImplementation::ReadResult;
+	if (!reader->start(Mode::Inspecting, start)) {
+		return PyBool_FromLong(0);
+	}
+	auto target = crl::time(std::max(position, 0LL));
+	const auto duration = reader->durationMs();
+	if (duration > 0 && target >= duration) {
+		target = std::max(duration - 1, crl::time(0));
+	}
+	if (target > 0 && !reader->inspectAt(target)) {
+		return PyBool_FromLong(0);
+	}
+	auto image = QImage();
+	auto hasAlpha = false;
+	auto index = 0;
+	if (reader->readFramesTill(-1, crl::now()) != ReadResult::Success
+		|| !reader->renderFrame(image, hasAlpha, index, QSize())
+		|| image.isNull()) {
+		return PyBool_FromLong(0);
+	}
+	const auto out = QString::fromUtf8(frame);
+	QDir().mkpath(QFileInfo(out).absolutePath());
+	return PyBool_FromLong(image.save(out, "PNG") ? 1 : 0);
+}
+
+PyObject *NativeStickerSets(PyObject *self, PyObject *args) {
+	const auto bytes = OnMain(QByteArray("[]"), [] {
+		auto list = QJsonArray();
+		if (const auto controller = ActiveController()) {
+			const auto &stickers = controller->session().data().stickers();
+			for (const auto setId : stickers.setsOrder()) {
+				const auto i = stickers.sets().find(setId);
+				if (i != stickers.sets().end()) {
+					list.push_back(StickerSetToJson(i->second.get()));
+				}
+			}
+		}
+		return QJsonDocument(list).toJson(QJsonDocument::Compact);
+	});
+	return Py_BuildValue("s", bytes.constData());
+}
+
+PyObject *NativeMediaInfo(PyObject *self, PyObject *args) {
+	const char *path = nullptr;
+	const char *frame = nullptr;
+	if (!PyArg_ParseTuple(args, "ss", &path, &frame)) {
+		return nullptr;
+	}
+	const auto source = QString::fromUtf8(path);
+	const auto target = QString::fromUtf8(frame);
+	if (!QFile::exists(source)) {
+		return Py_BuildValue("s", "{}");
+	}
+	const auto prepared = ::Media::Clip::PrepareForSending(source, QByteArray());
+	auto info = QJsonObject{ { u"mime"_q, prepared.filemime } };
+	using Info = Ui::PreparedFileInformation;
+	if (const auto video = std::get_if<Info::Video>(&prepared.media)) {
+		info.insert(u"type"_q, u"video"_q);
+		info.insert(u"duration_ms"_q, double(video->duration));
+		info.insert(u"width"_q, video->thumbnail.width());
+		info.insert(u"height"_q, video->thumbnail.height());
+		info.insert(u"audio"_q, video->hasAudio);
+		if (!target.isEmpty() && !video->thumbnail.isNull()) {
+			QDir().mkpath(QFileInfo(target).absolutePath());
+			if (video->thumbnail.save(target, "PNG")) {
+				info.insert(u"frame"_q, target);
+			}
+		}
+	} else if (const auto song = std::get_if<Info::Song>(&prepared.media)) {
+		info.insert(u"type"_q, u"audio"_q);
+		info.insert(u"duration_ms"_q, double(song->duration));
+		info.insert(u"title"_q, song->title);
+		info.insert(u"performer"_q, song->performer);
+	} else if (const auto image = std::get_if<Info::Image>(&prepared.media)) {
+		info.insert(u"type"_q, u"image"_q);
+		info.insert(u"width"_q, image->data.width());
+		info.insert(u"height"_q, image->data.height());
+	}
+	return Py_BuildValue("s", QJsonDocument(info).toJson(
+		QJsonDocument::Compact).constData());
+}
+
+PyObject *NativeCurrentTopic(PyObject *self, PyObject *args) {
+	return PyLong_FromLongLong(OnMain(int64(0), [] {
+		const auto controller = ActiveController();
+		const auto topic = controller
+			? controller->activeChatCurrent().topic()
+			: nullptr;
+		return topic ? int64(topic->rootId().bare) : int64(0);
+	}));
+}
+
+PyObject *NativeCurrentPeer(PyObject *self, PyObject *args) {
+	return PyLong_FromLongLong(OnMain(CurrentDialog.load(), [] {
+		if (const auto controller = ActiveController()) {
+			if (const auto peer = controller->activeChatCurrent().peer()) {
+				return DialogId(peer);
+			}
+		}
+		return CurrentDialog.load();
+	}));
 }
 
 PyObject *NativeSelfId(PyObject *self, PyObject *args) {
-	if (const auto controller = ActiveController()) {
-		return PyLong_FromLongLong(
-			int64(controller->session().userId().bare));
-	}
-	return PyLong_FromLongLong(0);
+	return PyLong_FromLongLong(OnMain(int64(0), [] {
+		const auto controller = ActiveController();
+		return controller
+			? int64(controller->session().userId().bare)
+			: int64(0);
+	}));
 }
 
 PyObject *NativeGetSelectedAccount(PyObject *self, PyObject *args) {
 	return PyLong_FromLongLong(0);
 }
 
-PyObject *NativePeerInfo(PyObject *self, PyObject *args) {
-	long long dialog = 0;
-	if (!PyArg_ParseTuple(args, "L", &dialog)) {
-		return nullptr;
-	}
+[[nodiscard]] QByteArray PeerInfoJson(int64 dialog) {
 	const auto controller = ActiveController();
 	const auto peer = controller ? ResolveDialog(&controller->session(), dialog) : nullptr;
 	if (!peer) {
-		return Py_BuildValue("s", "{}");
+		return "{}";
 	}
 	auto info = QJsonObject{
 		{ u"id"_q, double(dialog) },
@@ -1827,14 +2731,20 @@ PyObject *NativePeerInfo(PyObject *self, PyObject *args) {
 			: peer->isChat() ? u"chat"_q : u"channel"_q },
 		{ u"name"_q, peer->name() },
 		{ u"username"_q, peer->username() },
+		{ u"about"_q, peer->about() },
+		{ u"blocked"_q, peer->isBlocked() },
 	};
 	if (const auto user = peer->asUser()) {
+		info.insert(u"common_chats"_q, user->commonChatsCount());
 		info.insert(u"phone"_q, user->phone());
 		info.insert(u"bot"_q, user->isBot());
 		info.insert(u"premium"_q, user->isPremium());
 		info.insert(u"verified"_q, user->isVerified());
 		info.insert(u"scam"_q, user->isScam());
+		info.insert(u"fake"_q, user->isFake());
 		info.insert(u"contact"_q, user->isContact());
+		info.insert(u"deleted"_q, user->isInaccessible());
+		info.insert(u"support"_q, user->isSupport());
 		info.insert(u"bare_id"_q, QString::number(peerToUser(peer->id).bare));
 		info.insert(u"access_hash"_q, QString::number(user->accessHash()));
 		info.insert(u"self"_q, user->isSelf());
@@ -1845,15 +2755,36 @@ PyObject *NativePeerInfo(PyObject *self, PyObject *args) {
 		info.insert(u"forum"_q, channel->isForum());
 		info.insert(u"verified"_q, channel->isVerified());
 		info.insert(u"members"_q, channel->membersCount());
+		info.insert(u"creator"_q, channel->amCreator());
+		info.insert(u"left"_q, channel->haveLeft());
+		info.insert(u"forbidden"_q, channel->isForbidden());
+		info.insert(u"scam"_q, channel->isScam());
+		info.insert(u"fake"_q, channel->isFake());
+		info.insert(u"admin"_q, channel->amCreator() || channel->hasAdminRights());
 	} else if (const auto chat = peer->asChat()) {
 		info.insert(u"bare_id"_q, QString::number(peerToChat(peer->id).bare));
+		info.insert(u"members"_q, chat->count);
+		info.insert(u"creator"_q, chat->amCreator());
+		info.insert(u"left"_q, chat->haveLeft());
+		info.insert(u"forbidden"_q, chat->isForbidden());
+		info.insert(u"admin"_q, chat->amCreator() || chat->hasAdminRights());
 	}
 	if (const auto history = peer->owner().historyLoaded(peer->id)) {
 		info.insert(u"muted"_q, history->muted());
 		info.insert(u"unread"_q, history->unreadCount());
 	}
-	return Py_BuildValue("s",
-		QJsonDocument(info).toJson(QJsonDocument::Compact).constData());
+	return QJsonDocument(info).toJson(QJsonDocument::Compact);
+}
+
+PyObject *NativePeerInfo(PyObject *self, PyObject *args) {
+	long long dialog = 0;
+	if (!PyArg_ParseTuple(args, "L", &dialog)) {
+		return nullptr;
+	}
+	const auto bytes = OnMain(QByteArray("{}"), [=] {
+		return PeerInfoJson(dialog);
+	});
+	return Py_BuildValue("s", bytes.constData());
 }
 
 PyObject *NativeGetHistory(PyObject *self, PyObject *args) {
@@ -1863,17 +2794,40 @@ PyObject *NativeGetHistory(PyObject *self, PyObject *args) {
 		return nullptr;
 	}
 	limit = std::clamp(limit, 1, 500);
-	auto &state = Instance();
-	auto array = QJsonArray();
-	for (auto it = state.recent.rbegin()
-		; it != state.recent.rend() && array.size() < limit
-		; ++it) {
-		if (int64(it->value(u"dialog_id"_q).toDouble()) == dialog) {
-			array.append(*it);
-		}
-	}
-	return Py_BuildValue("s",
-		QJsonDocument(array).toJson(QJsonDocument::Compact).constData());
+	const auto bytes = OnMain(QByteArray("[]"), [=] {
+		auto array = QJsonArray();
+	    const auto controller = ActiveController();
+	    const auto peer = controller ? ResolveDialog(&controller->session(), dialog) : nullptr;
+	    const auto history = peer ? peer->owner().historyLoaded(peer->id) : nullptr;
+	    if (history) {
+	        auto seen = base::flat_set<int64>();
+	        const auto add = [&](not_null<HistoryItem*> item) {
+	            if (item->isRegular() && seen.emplace(item->id.bare).second) {
+	                array.append(MessageToJson(item));
+	            }
+	        };
+	        for (auto block = history->blocks.rbegin();
+	             block != history->blocks.rend() && array.size() < limit;
+	             ++block) {
+	            const auto &messages = (*block)->messages;
+	            for (auto it = messages.rbegin(); it != messages.rend() && array.size() < limit; ++it) {
+	                add((*it)->data());
+	            }
+	        }
+	        const auto &recent = Instance().recent;
+	        for (auto it = recent.rbegin(); it != recent.rend() && array.size() < limit; ++it) {
+	            if (it->value(u"dialog_id"_q).toInteger() != dialog) {
+	                continue;
+	            }
+	            const auto id = MsgId(it->value(u"id"_q).toInteger());
+	            if (const auto item = peer->owner().message(peer->id, id)) {
+	                add(item);
+	            }
+	        }
+	    }
+		return QJsonDocument(array).toJson(QJsonDocument::Compact);
+	});
+	return Py_BuildValue("s", bytes.constData());
 }
 
 PyObject *NativeSendMedia(PyObject *self, PyObject *args) {
@@ -1970,9 +2924,11 @@ PyObject *NativeEditMessage(PyObject *self, PyObject *args) {
 			TextWithEntities{ textValue, ParseEntities(entitiesValue) },
 			{},
 			{},
-			nullptr,
-			nullptr,
-			false);
+			[](mtpRequestId) {},
+			[](const QString &error, mtpRequestId) {
+				LOG(("Plugins: edit message failed %1").arg(error));
+			},
+			item->media() && item->media()->hasSpoiler());
 	});
 	return Py_BuildValue("");
 }
@@ -2007,6 +2963,10 @@ public:
 		return true;
 	}
 
+	[[nodiscard]] const QVector<mtpPrime> &primes() const {
+		return _data;
+	}
+
 	[[nodiscard]] QByteArray bytes() const {
 		return QByteArray(
 			reinterpret_cast<const char*>(_data.constData()),
@@ -2022,17 +2982,53 @@ private:
 
 using RawRequest = tl::boxed<RawRequestBare>;
 
-PyObject *NativeSendRawRequest(PyObject *self, PyObject *args) {
-	const char *encoded = nullptr;
-	const char *callbackId = nullptr;
-	if (!PyArg_ParseTuple(args, "ss", &encoded, &callbackId)) {
-		return nullptr;
+[[nodiscard]] base::flat_set<mtpRequestId> &PluginRequests() {
+	static auto result = base::flat_set<mtpRequestId>();
+	return result;
+}
+
+mtpRequestId RememberPluginRequest(mtpRequestId id) {
+	if (id) {
+		auto &list = PluginRequests();
+		if (list.size() > 4096) {
+			list.erase(list.begin(), list.begin() + 2048);
+		}
+		list.emplace(id);
 	}
-	const auto bytes = QByteArray::fromBase64(QByteArray(encoded));
-	const auto callback = QString::fromUtf8(callbackId);
+	return id;
+}
+
+void ApplyRawUpdates(
+		not_null<Main::Session*> session,
+		const QVector<mtpPrime> &primes) {
+	if (primes.isEmpty()) {
+		return;
+	}
+	switch (mtpTypeId(primes[0])) {
+	case mtpc_updateShortSentMessage:
+		session->updates().getDifference();
+		return;
+	case mtpc_updatesTooLong:
+	case mtpc_updateShortMessage:
+	case mtpc_updateShortChatMessage:
+	case mtpc_updateShort:
+	case mtpc_updatesCombined:
+	case mtpc_updates: break;
+	default: return;
+	}
+	auto updates = MTPUpdates();
+	auto from = primes.constData();
+	if (updates.read(from, from + primes.size())) {
+		session->api().applyUpdates(updates);
+	}
+}
+
+[[nodiscard]] int64 SendRawRequest(
+		const QByteArray &bytes,
+		const QString &callback) {
 	const auto controller = ActiveController();
 	if (!controller || bytes.size() < 4 || (bytes.size() % 4) != 0) {
-		return PyLong_FromLongLong(0);
+		return 0;
 	}
 	auto primes = QVector<mtpPrime>(bytes.size() / 4);
 	memcpy(primes.data(), bytes.constData(), bytes.size());
@@ -2045,12 +3041,13 @@ PyObject *NativeSendRawRequest(PyObject *self, PyObject *args) {
 				{ u"code"_q, 403 },
 			});
 		});
-		return PyLong_FromLongLong(0);
+		return 0;
 	}
 	const auto session = &controller->session();
 	const auto id = session->api().request(
 		RawRequest(RawRequestBare(std::move(primes)))
 	).done([=](const RawRequest &result) {
+		ApplyRawUpdates(session, result.primes());
 		Call(u"request_callback"_q, QJsonObject{
 			{ u"id"_q, callback },
 			{ u"raw"_q, QString::fromLatin1(result.bytes().toBase64()) },
@@ -2062,20 +3059,28 @@ PyObject *NativeSendRawRequest(PyObject *self, PyObject *args) {
 			{ u"code"_q, error.code() },
 		});
 	}).send();
-	return PyLong_FromLongLong(id);
+	return RememberPluginRequest(id);
 }
 
-PyObject *NativeSendRequest(PyObject *self, PyObject *args) {
-	const char *requestJson = nullptr;
+PyObject *NativeSendRawRequest(PyObject *self, PyObject *args) {
+	const char *encoded = nullptr;
 	const char *callbackId = nullptr;
-	if (!PyArg_ParseTuple(args, "ss", &requestJson, &callbackId)) {
+	if (!PyArg_ParseTuple(args, "ss", &encoded, &callbackId)) {
 		return nullptr;
 	}
-	const auto payload = QJsonDocument::fromJson(
-		QString::fromUtf8(requestJson).toUtf8()).object();
+	const auto bytes = QByteArray::fromBase64(QByteArray(encoded));
+	const auto callback = QString::fromUtf8(callbackId);
+	return PyLong_FromLongLong(OnMain(int64(0), [=] {
+		return SendRawRequest(bytes, callback);
+	}));
+}
+
+[[nodiscard]] int64 SendNamedRequest(
+		const QByteArray &json,
+		const QString &callback) {
+	const auto payload = QJsonDocument::fromJson(json).object();
 	const auto name = payload.value(u"request"_q).toString();
 	const auto params = payload.value(u"params"_q).toObject();
-	const auto callback = QString::fromUtf8(callbackId);
 	const auto finish = [=](const QJsonObject &response, const QString &error) {
 		Call(u"request_callback"_q, QJsonObject{
 			{ u"id"_q, callback },
@@ -2085,7 +3090,7 @@ PyObject *NativeSendRequest(PyObject *self, PyObject *args) {
 	};
 	const auto controller = ActiveController();
 	if (!controller || name.isEmpty()) {
-		return PyLong_FromLongLong(0);
+		return 0;
 	}
 	const auto session = &controller->session();
 	if (name == u"messages_setTyping"_q || name == u"setTyping"_q) {
@@ -2094,7 +3099,7 @@ PyObject *NativeSendRequest(PyObject *self, PyObject *args) {
 			int64(params.value(u"peer"_q).toDouble()));
 		if (!peer) {
 			finish({}, u"peer not found"_q);
-			return PyLong_FromLongLong(0);
+			return 0;
 		}
 		const auto id = session->api().request(MTPmessages_SetTyping(
 			MTP_flags(MTPmessages_SetTyping::Flag(0)),
@@ -2106,7 +3111,7 @@ PyObject *NativeSendRequest(PyObject *self, PyObject *args) {
 		}).fail([=](const MTP::Error &error) {
 			finish({}, error.type());
 		}).send();
-		return PyLong_FromLongLong(id);
+		return RememberPluginRequest(id);
 	}
 	if (name == u"account_updateStatus"_q || name == u"updateStatus"_q) {
 		const auto offline = params.value(u"offline"_q).toBool();
@@ -2117,10 +3122,23 @@ PyObject *NativeSendRequest(PyObject *self, PyObject *args) {
 		}).fail([=](const MTP::Error &error) {
 			finish({}, error.type());
 		}).send();
-		return PyLong_FromLongLong(id);
+		return RememberPluginRequest(id);
 	}
 	LOG(("Plugins: send_request: unknown request %1").arg(name));
-	return PyLong_FromLongLong(0);
+	return 0;
+}
+
+PyObject *NativeSendRequest(PyObject *self, PyObject *args) {
+	const char *requestJson = nullptr;
+	const char *callbackId = nullptr;
+	if (!PyArg_ParseTuple(args, "ss", &requestJson, &callbackId)) {
+		return nullptr;
+	}
+	const auto json = QByteArray(requestJson);
+	const auto callback = QString::fromUtf8(callbackId);
+	return PyLong_FromLongLong(OnMain(int64(0), [=] {
+		return SendNamedRequest(json, callback);
+	}));
 }
 
 PyObject *NativeViewsShowSheet(PyObject *self, PyObject *args) {
@@ -2150,6 +3168,33 @@ PyObject *NativeViewsDismissSheet(PyObject *self, PyObject *args) {
 	return Py_BuildValue("");
 }
 
+PyObject *NativeViewsShowOverlay(PyObject *self, PyObject *args) {
+	const char *payload = nullptr;
+	if (!PyArg_ParseTuple(args, "s", &payload)) {
+		return nullptr;
+	}
+	Extera::Views::ShowOverlay(QString::fromUtf8(payload));
+	return Py_BuildValue("");
+}
+
+PyObject *NativeViewsUpdateOverlay(PyObject *self, PyObject *args) {
+	const char *payload = nullptr;
+	if (!PyArg_ParseTuple(args, "s", &payload)) {
+		return nullptr;
+	}
+	Extera::Views::UpdateOverlay(QString::fromUtf8(payload));
+	return Py_BuildValue("");
+}
+
+PyObject *NativeViewsRemoveOverlay(PyObject *self, PyObject *args) {
+	long long id = 0;
+	if (!PyArg_ParseTuple(args, "L", &id)) {
+		return nullptr;
+	}
+	Extera::Views::RemoveOverlay(id);
+	return Py_BuildValue("");
+}
+
 PyObject *NativeViewsRenderCanvas(PyObject *self, PyObject *args) {
 	long long canvasId = 0;
 	int width = 0;
@@ -2175,7 +3220,20 @@ PyObject *NativeMeasureText(PyObject *self, PyObject *args) {
 }
 
 PyObject *NativeUiMetrics(PyObject *self, PyObject *args) {
-	return Py_BuildValue("s", Extera::Views::UiMetrics().toUtf8().constData());
+	const auto bytes = OnMain(QByteArray(), [] {
+		return Extera::Views::UiMetrics().toUtf8();
+	});
+	return Py_BuildValue("s", bytes.constData());
+}
+
+PyObject *NativeViewGeometry(PyObject *self, PyObject *args) {
+	long long id = 0;
+	if (!PyArg_ParseTuple(args, "L", &id)) {
+		return nullptr;
+	}
+	return Py_BuildValue(
+		"s",
+		Extera::Views::ViewGeometry(id).toUtf8().constData());
 }
 
 PyObject *NativeThemeColor(PyObject *self, PyObject *args) {
@@ -2198,12 +3256,17 @@ PyMethodDef NativeMethods[] = {
 	{ "update_alert", NativeUpdateAlert, METH_VARARGS, nullptr },
 	{ "webview_open", NativeWebviewOpen, METH_VARARGS, nullptr },
 	{ "set_ui_hooks", NativeSetUiHooks, METH_VARARGS, nullptr },
+	{ "badge_info", NativeBadgeInfo, METH_VARARGS, nullptr },
 	{ "pick_peers", NativePickPeers, METH_VARARGS, nullptr },
 	{ "player_state", NativePlayerState, METH_VARARGS, nullptr },
+    { "player_playlist", NativePlayerPlaylist, METH_NOARGS, nullptr },
 	{ "dialogs_list", NativeDialogsList, METH_VARARGS, nullptr },
 	{ "compose_get", NativeComposeGet, METH_VARARGS, nullptr },
 	{ "compose_set", NativeComposeSet, METH_VARARGS, nullptr },
+    { "compose_cursor", NativeComposeCursor, METH_NOARGS, nullptr },
+    { "compose_edit", NativeComposeEdit, METH_VARARGS, nullptr },
 	{ "compose_info", NativeComposeInfo, METH_VARARGS, nullptr },
+	{ "select_dialog_filter", NativeSelectDialogFilter, METH_VARARGS, nullptr },
 	{ "dialog_filters", NativeDialogFilters, METH_VARARGS, nullptr },
 	{ "player_action", NativePlayerAction, METH_VARARGS, nullptr },
 	{ "webview_eval", NativeWebviewEval, METH_VARARGS, nullptr },
@@ -2211,7 +3274,30 @@ PyMethodDef NativeMethods[] = {
 	{ "settings_changed", NativeSettingsChanged, METH_VARARGS, nullptr },
 	{ "plugins_changed", NativePluginsChanged, METH_VARARGS, nullptr },
 	{ "open_plugin_settings", NativeOpenPluginSettings, METH_VARARGS, nullptr },
+	{ "install_file", NativeInstallFile, METH_VARARGS, nullptr },
+	{ "peer_by_username", NativePeerByUsername, METH_VARARGS, nullptr },
+	{ "current_topic", NativeCurrentTopic, METH_VARARGS, nullptr },
+	{ "media_info", NativeMediaInfo, METH_VARARGS, nullptr },
+	{ "sticker_set", NativeStickerSet, METH_VARARGS, nullptr },
+	{ "sticker_sets", NativeStickerSets, METH_VARARGS, nullptr },
+	{ "recent_stickers", NativeRecentStickers, METH_VARARGS, nullptr },
+	{ "media_view_action", NativeMediaViewAction, METH_VARARGS, nullptr },
+	{ "media_view_shown", NativeMediaViewShown, METH_VARARGS, nullptr },
+	{ "audio_play", NativeAudioPlay, METH_VARARGS, nullptr },
+	{ "audio_stop", NativeAudioStop, METH_VARARGS, nullptr },
+	{ "audio_state", NativeAudioState, METH_VARARGS, nullptr },
+	{ "video_frame", NativeVideoFrame, METH_VARARGS, nullptr },
+	{ "views_show_overlay", NativeViewsShowOverlay, METH_VARARGS, nullptr },
+	{ "views_update_overlay", NativeViewsUpdateOverlay, METH_VARARGS, nullptr },
+	{ "views_remove_overlay", NativeViewsRemoveOverlay, METH_VARARGS, nullptr },
+	{ "cancel_request", NativeCancelRequest, METH_VARARGS, nullptr },
+	{ "compose_reply", NativeComposeReply, METH_VARARGS, nullptr },
+	{ "message_info", NativeMessageInfo, METH_VARARGS, nullptr },
+	{ "download_document", NativeDownloadDocument, METH_VARARGS, nullptr },
+    { "document_progress", NativeDocumentProgress, METH_VARARGS, nullptr },
+	{ "document_state", NativeDocumentState, METH_VARARGS, nullptr },
 	{ "current_peer", NativeCurrentPeer, METH_VARARGS, nullptr },
+	{ "mention_results", NativeMentionResults, METH_VARARGS, nullptr },
 	{ "get_selected_account", NativeGetSelectedAccount, METH_VARARGS, nullptr },
 	{ "self_id", NativeSelfId, METH_VARARGS, nullptr },
 	{ "peer_info", NativePeerInfo, METH_VARARGS, nullptr },
@@ -2226,6 +3312,7 @@ PyMethodDef NativeMethods[] = {
 	{ "views_render_canvas", NativeViewsRenderCanvas, METH_VARARGS, nullptr },
 	{ "measure_text", NativeMeasureText, METH_VARARGS, nullptr },
 	{ "ui_metrics", NativeUiMetrics, METH_VARARGS, nullptr },
+	{ "view_geometry", NativeViewGeometry, METH_VARARGS, nullptr },
 	{ "theme_color", NativeThemeColor, METH_VARARGS, nullptr },
 	{ "sbx_install", NativeSbxInstall, METH_VARARGS, nullptr },
 	{ "sbx_state", NativeSbxState, METH_NOARGS, nullptr },
@@ -2302,6 +3389,14 @@ PyObject *InitNativeModule() {
 	return result.trimmed();
 }
 
+#ifdef Q_OS_WIN
+// The runtime must match the headers and the import library we build with,
+// a delay-loaded import from another version would crash the application.
+[[nodiscard]] QString PythonLibraryName() {
+	return u"python%1%2"_q.arg(PY_MAJOR_VERSION).arg(PY_MINOR_VERSION);
+}
+#endif // Q_OS_WIN
+
 [[nodiscard]] bool InitInterpreter(const QString &runtime) {
 	auto config = PyConfig();
 	PyConfig_InitIsolatedConfig(&config);
@@ -2322,8 +3417,9 @@ PyObject *InitNativeModule() {
 	}
 	config.module_search_paths_set = 1;
 	auto paths = QStringList();
-	if (QFile::exists(runtime + u"python312.zip"_q)) {
-		paths.push_back(runtime + u"python312.zip"_q);
+	const auto archive = runtime + PythonLibraryName() + u".zip"_q;
+	if (QFile::exists(archive)) {
+		paths.push_back(archive);
 	}
 	for (const auto &candidate : {
 			runtime + u"Lib"_q,
@@ -2383,7 +3479,6 @@ PyObject *InitNativeModule() {
 	PyConfig_Clear(&config);
 
 #ifndef Q_OS_WIN
-	// Add runtime and extera directories to sys.path so modules can be imported
 	PyObject *sysPath = PySys_GetObject("path");
 	if (sysPath && PyList_Check(sysPath)) {
 		const auto extraPaths = QStringList{
@@ -2426,7 +3521,7 @@ bool IsPluginFile(const QString &path) {
 
 bool Available() {
 #ifdef Q_OS_WIN
-	return QFile::exists(RuntimePath() + u"python312.dll"_q)
+	return QFile::exists(RuntimePath() + PythonLibraryName() + u".dll"_q)
 		&& QFile::exists(RuntimePath() + u"extera/extera_host.py"_q);
 #else // Q_OS_WIN
 	return QFile::exists(RuntimePath() + u"extera/extera_host.py"_q);
@@ -2449,10 +3544,11 @@ void VerifyInstalledPlugins() {
 	const auto session = &controller->session();
 	for (const auto &entry : Call(u"list"_q, QJsonObject()).toArray()) {
 		const auto info = entry.toObject();
-		if (info.value(u"trusted"_q).toBool()) {
+		const auto trusted = info.value(u"trusted"_q).toBool();
+		const auto path = info.value(u"path"_q).toString();
+		if (trusted) {
 			continue;
 		}
-		const auto path = info.value(u"path"_q).toString();
 		Extera::PluginTrust::Verify(session, path, [=](bool ok) {
 			if (!ok) {
 				return;
@@ -2468,7 +3564,9 @@ void VerifyInstalledPlugins() {
 
 void Start() {
 	auto &state = Instance();
-	if (state.started) {
+	if (state.started || state.interpreterTried || Finished) {
+		// Python aborts the process if it is initialized once again,
+		// no matter if the first attempt was successful.
 		return;
 	}
 	const auto watchToggle = [&] {
@@ -2503,7 +3601,7 @@ void Start() {
 	}
 #ifdef Q_OS_WIN
 	const auto dll = QDir::toNativeSeparators(
-		RuntimePath() + u"python312.dll"_q).toStdWString();
+		RuntimePath() + PythonLibraryName() + u".dll"_q).toStdWString();
 	if (!LoadLibraryExW(
 			dll.c_str(),
 			nullptr,
@@ -2516,6 +3614,7 @@ void Start() {
 		return;
 	}
 #endif // Q_OS_WIN
+	state.interpreterTried = true;
 	if (PyImport_AppendInittab("_extera", InitNativeModule) == -1) {
 		state.error = u"Native module registration failed"_q;
 		return;
@@ -2542,6 +3641,11 @@ void Start() {
 		return;
 	}
 	QDir().mkpath(DataPath() + u"plugins"_q);
+	style::PaletteChanged() | rpl::on_next([] {
+		[[maybe_unused]] const auto ignored = InterceptClientEvent(
+			u"theme_changed"_q,
+			nullptr);
+	}, state.lifetime);
 	RefreshSecrets();
 	[[maybe_unused]] static const auto secretsTimer = [] {
 		const auto timer = new QTimer(QCoreApplication::instance());
@@ -2555,19 +3659,19 @@ void Start() {
 	}
 	if (QFile::exists(StartMarkerPath())
 		&& !Extera::Bool(u"plugins_safe_mode"_q)
-		&& !Extera::Bool(u"plugins_no_auto_safe"_q)) {
+		&& !Extera::Bool(u"plugins_no_auto_safe"_q)
+		&& (StoppedWhileStarting()
+			|| Exd::CrashLog::PluginCrashSince(
+				QFileInfo(StartMarkerPath()).lastModified()))) {
 		Extera::Config::Instance().setBool(u"plugins_safe_mode"_q, true);
 		Extera::Config::Instance().saveNow();
 		ShowAutoSafeModeBox();
 	}
-	{
-		auto marker = QFile(StartMarkerPath());
-		if (marker.open(QIODevice::WriteOnly)) {
-			marker.write("1");
-		}
-	}
+	WriteStartMarker(kMarkerStarting);
 	base::call_delayed(30000, [] {
-		QFile::remove(StartMarkerPath());
+		if (Instance().started) {
+			WriteStartMarker(kMarkerRunning);
+		}
 	});
 	Call(u"init"_q, QJsonObject{
 		{ u"plugins"_q, DataPath() + u"plugins"_q },
@@ -2576,6 +3680,7 @@ void Start() {
 		{ u"unknown_sources"_q, Extera::Bool(u"plugins_unknown_sources"_q) },
 		{ u"sandbox_level"_q, Extera::Int(u"plugins_guard_level"_q) },
 		{ u"lang"_q, Lang::Id() },
+		{ u"client_version"_q, Extera::Update::VersionText() },
 	});
 	Extera::Config::Instance().intChanges(
 		u"plugins_guard_level"_q
@@ -2614,6 +3719,7 @@ void Start() {
 }
 
 void Shutdown() {
+	Finished = true;
 	auto &state = Instance();
 	if (!state.started) {
 		return;
@@ -2626,6 +3732,10 @@ void Shutdown() {
 	WatchdogRunning = false;
 	state.started = false;
 	QFile::remove(StartMarkerPath());
+
+	// Keep the GIL till the process ends, so that the plugin threads
+	// don't use the application while it is being destroyed.
+	[[maybe_unused]] const auto kept = PyGILState_Ensure();
 }
 
 QJsonValue Call(const QString &method, const QJsonObject &args) {
@@ -2633,8 +3743,7 @@ QJsonValue Call(const QString &method, const QJsonObject &args) {
 	if (!state.started) {
 		// Install/enable (and any plugin file already on disk) must bring up
 		// the deferred runtime before the request can be dispatched.
-		if (QCoreApplication::instance()
-			&& QThread::currentThread() == QCoreApplication::instance()->thread()
+		if (IsMainThread()
 			&& Extera::Bool(u"plugins_enabled"_q)
 			&& (method == u"install"_q
 				|| method == u"set_enabled"_q
@@ -2655,6 +3764,9 @@ QJsonValue Call(const QString &method, const QJsonObject &args) {
 	const auto callStart = crl::now();
 	{
 		auto gil = Gil();
+		Exd::CrashLog::SetPluginContext(
+			method,
+			args.value(u"id"_q).toString());
 		const auto result = PyObject_CallFunction(
 			state.dispatch,
 			"ss",
@@ -2800,6 +3912,7 @@ std::vector<MenuItem> MenuItems(const QString &type) {
 		result.push_back({
 			entry.value(u"id"_q).toString(),
 			entry.value(u"text"_q).toString(),
+			entry.value(u"icon"_q).toString(),
 		});
 	}
 	return result;
@@ -2817,6 +3930,54 @@ void ClickMenuItem(const QString &id, QJsonObject context) {
 
 rpl::producer<> listChanges() {
 	return Instance().listChanges.events();
+}
+
+rpl::producer<> FilterTabsChanges() {
+	return Instance().filterTabsChanges.events();
+}
+
+QJsonObject FilterTabsEvent(QJsonObject args) {
+	auto &state = Instance();
+	if (!state.started || state.uiHookInFlight || !HasUiHook(u"filter_tab"_q)) {
+		return {};
+	}
+	state.uiHookInFlight = true;
+	const auto result = Call(u"filter_tabs_event"_q, args);
+	state.uiHookInFlight = false;
+	return result.toObject();
+}
+
+rpl::producer<QJsonObject> ViewerCommands() {
+	return Instance().viewerCommands.events();
+}
+
+QJsonArray ViewerEvent(QJsonObject args, HistoryItem *item) {
+	auto &state = Instance();
+	if (!state.started || state.uiHookInFlight || !HasUiHook(u"media_view_open"_q)) {
+		return {};
+	}
+	if (item) {
+		args.insert(u"message"_q, MessageToJson(item));
+	}
+	state.uiHookInFlight = true;
+	const auto result = Call(u"viewer_event"_q, args);
+	state.uiHookInFlight = false;
+	return result.toArray();
+}
+
+rpl::producer<QJsonObject> MentionUpdates() {
+	return Instance().mentionUpdates.events();
+}
+
+QJsonObject MentionEvent(const QJsonObject &args) {
+	auto &state = Instance();
+	if (!state.started || state.uiHookInFlight || !HasUiHook(u"mention_search"_q)) {
+		return {};
+	}
+	state.uiHookInFlight = true;
+	const auto result = Call(u"mention_event"_q, args);
+	state.uiHookInFlight = false;
+	return result.toObject();
 }
 
 rpl::producer<QString> settingsChanges() {
@@ -2889,7 +4050,12 @@ int ExportAll(const QString &folder) {
 	if (!media) {
 		return {};
 	}
-	auto result = QJsonObject();
+	auto result = QJsonObject{
+        { u"spoiler"_q, media->hasSpoiler() },
+        { u"ttl_seconds"_q, double(media->ttlSeconds()) },
+        { u"single_view"_q, media->ttlSecondsSingleView() },
+    };
+
 	if (const auto photo = media->photo()) {
 		result.insert(u"type"_q, u"photo"_q);
 		result.insert(u"photo_id"_q, QString::number(photo->id));
@@ -2911,7 +4077,16 @@ int ExportAll(const QString &folder) {
 			: u"document"_q;
 		result.insert(u"type"_q, type);
 		result.insert(u"document_id"_q, QString::number(document->id));
-		result.insert(u"file_name"_q, document->filename());
+		result.insert(u"loading"_q, document->loading());
+        result.insert(u"download_progress"_q, document->progress());
+        if (const auto voice = document->voice(); voice && !voice->waveform.empty()) {
+            auto samples = QJsonArray();
+            for (const auto sample : voice->waveform) {
+                samples.push_back(int(sample));
+            }
+            result.insert(u"waveform"_q, samples);
+        }
+        result.insert(u"file_name"_q, document->filename());
 		result.insert(u"mime"_q, document->mimeString());
 		result.insert(u"size"_q, double(document->size));
 		result.insert(u"duration_ms"_q, double(std::max(document->duration(), crl::time(0))));
@@ -2969,8 +4144,24 @@ int ExportAll(const QString &folder) {
 		{ u"service"_q, item->isService() },
 		{ u"post"_q, item->isPost() },
 		{ u"pinned"_q, item->isPinned() },
-		{ u"views"_q, item->viewsCount() },
+		{ u"unread"_q, item->unread(item->history()) },
+        { u"media_unread"_q, item->isUnreadMedia() },
+        { u"mentioned"_q, item->isUnreadMention() },
+        { u"unread_reaction"_q, item->hasUnreadReaction() },
+        { u"sending"_q, item->isSending() },
+        { u"send_error"_q, item->hasFailed() },
+        { u"scheduled"_q, item->isScheduled() },
+        { u"from_scheduled"_q, item->isFromScheduled() },
+        { u"ttl_covered"_q, item->isTtlCoveredMedia() },
+        { u"destroy_at"_q, double(item->ttlDestroyAt()) },
+        { u"can_forward"_q, item->allowsForward() },
+        { u"can_delete"_q, item->canDelete() },
+        { u"can_delete_everyone"_q, item->canDeleteForEveryone(base::unixtime::now()) },
+        { u"can_edit"_q, item->allowsEdit(base::unixtime::now()) },
+        { u"can_edit_media"_q, item->allowsEditMedia() },
+        { u"views"_q, item->viewsCount() },
 		{ u"reply_to"_q, double(item->replyToId().bare) },
+		{ u"topic_id"_q, double(item->topicRootId().bare) },
 		{ u"group_id"_q, QString::number(item->groupId().value) },
 		{ u"peer_type"_q, PeerTypeName(peer) },
 		{ u"sender_type"_q, from ? PeerTypeName(from) : QString() },
@@ -3029,6 +4220,22 @@ void QueueEvent(QJsonObject event) {
 		state.pendingEvents.pop_front();
 	}
 	QueueFlush();
+}
+
+void NotifyMessageRemoved(not_null<HistoryItem*> item) {
+	auto &state = Instance();
+	if (!state.started || state.eventInFlight || !HasUiHook(u"messages_deleted"_q)) {
+		return;
+	}
+	QueueEvent(QJsonObject{
+		{ u"type"_q, u"update"_q },
+		{ u"name"_q, u"updateDeleteMessages"_q },
+		{ u"account"_q, 0 },
+		{ u"update"_q, QJsonObject{
+			{ u"id"_q, double(item->id.bare) },
+			{ u"dialog_id"_q, double(DialogId(item->history()->peer)) },
+		} },
+	});
 }
 
 void NotifyNewMessage(not_null<HistoryItem*> item) {
@@ -3129,15 +4336,169 @@ bool InterceptClientEvent(
 	return cancelled;
 }
 
+void FillSendMenuExtra(not_null<Ui::PopupMenu*> menu) {
+	auto &state = Instance();
+	if (!state.started || state.clientEventInFlight || !HasUiHook(u"send_menu"_q)) {
+		return;
+	}
+	state.clientEventInFlight = true;
+	const auto items = Call(u"send_menu"_q, QJsonObject()).toArray();
+	state.clientEventInFlight = false;
+	if (items.isEmpty()) {
+		return;
+	}
+	menu->addSeparator();
+	for (const auto &value : items) {
+		const auto item = value.toObject();
+		const auto id = item.value(u"id"_q).toInt();
+		const auto text = item.value(u"text"_q).toString();
+		if (text.isEmpty()) {
+			continue;
+		}
+		menu->addAction(text, [=] {
+			Call(u"send_menu_click"_q, QJsonObject{ { u"id"_q, id } });
+		});
+	}
+}
+
 void RegisterComposeField(
 		QObject *guard,
 		Fn<QString()> get,
-		Fn<void(const QString&, bool)> set) {
+		Fn<void(const QString&, bool)> set,
+		Fn<QJsonObject()> state,
+		Fn<bool(const QString&, int64)> action) {
 	auto &list = ComposeFields();
 	list.erase(ranges::remove_if(list, [](const ComposeField &field) {
 		return !field.guard;
 	}), list.end());
-	list.push_back({ guard, std::move(get), std::move(set) });
+	list.push_back({ guard, std::move(get), std::move(set),
+		std::move(state), std::move(action) });
+}
+
+void NotifyPlayback(
+        bool voice,
+        HistoryItem *item,
+        uint64 documentId,
+        int64 position,
+        int64 duration,
+        bool paused,
+        bool stopped) {
+    auto &state = Instance();
+    if (!state.started || !HasUiHook(u"player_progress"_q)) {
+        return;
+    }
+    auto &last = state.playback[voice ? 1 : 0];
+    const auto context = item ? item->fullId() : FullMsgId();
+    const auto track = documentId != last.document || context != last.context;
+    const auto started = !stopped && (track || last.stopped);
+    const auto changed = track || paused != last.paused || stopped != last.stopped;
+    const auto tick = position / 250;
+    if (!changed && (stopped || last.tick == tick)) {
+        return;
+    }
+    last = { documentId, context, tick, paused, stopped };
+    auto args = QJsonObject{
+        { u"type"_q, u"playback"_q },
+        { u"voice"_q, voice },
+        { u"document_id"_q, QString::number(documentId) },
+        { u"started"_q, started },
+        { u"changed"_q, changed },
+        { u"paused"_q, paused },
+        { u"stopped"_q, stopped },
+        { u"position_ms"_q, double(position) },
+        { u"duration_ms"_q, double(duration) },
+    };
+    if (item) {
+        args.insert(u"message"_q, MessageToJson(item));
+    }
+    QueueEvent(std::move(args));
+}
+
+std::optional<int64> PlaylistNeighbor(
+		HistoryItem *item,
+		int delta,
+		bool shuffle,
+		bool repeat) {
+	auto &state = Instance();
+	if (!item || !state.started || state.clientEventInFlight
+		|| !HasUiHook(u"player_order"_q)) {
+		return std::nullopt;
+	}
+	const auto controller = ActiveController();
+	if (!controller || &controller->session() != &item->history()->session()) {
+		return std::nullopt;
+	}
+	state.clientEventInFlight = true;
+	const auto result = Call(u"playlist_neighbor"_q, QJsonObject{
+		{ u"dialog"_q, double(DialogId(item->history()->peer)) },
+		{ u"id"_q, double(item->id.bare) },
+		{ u"delta"_q, delta },
+		{ u"shuffle"_q, shuffle },
+		{ u"repeat"_q, repeat },
+	});
+	state.clientEventInFlight = false;
+	if (!result.isDouble()) {
+		return std::nullopt;
+	}
+	return result.toInteger();
+}
+
+std::optional<double> FilterPlayerSeek(HistoryItem *item, double progress) {
+    auto &state = Instance();
+    if (!state.started || state.clientEventInFlight || !HasUiHook(u"player_seek"_q)) {
+        return progress;
+    }
+    auto data = QJsonObject{ { u"progress"_q, progress } };
+    if (item) {
+        data.insert(u"message"_q, MessageToJson(item));
+    }
+    state.clientEventInFlight = true;
+    const auto result = Call(u"player_seek"_q, data).toObject();
+    state.clientEventInFlight = false;
+    if (result.value(u"cancel"_q).toBool()) {
+        return std::nullopt;
+    }
+    return std::clamp(result.value(u"progress"_q).toDouble(progress), 0., 1.);
+}
+
+QJsonObject UpdatePlayerLayout(QJsonObject layout) {
+	if (!Instance().started || Instance().uiHookInFlight) {
+		return {};
+	}
+	layout.insert(u"action"_q, u"layout"_q);
+	Instance().uiHookInFlight = true;
+	const auto result = Call(u"player_menu"_q, layout);
+	Instance().uiHookInFlight = false;
+	return result.toObject();
+}
+
+bool PlayerTouch(QJsonObject event) {
+	if (!Instance().started || Instance().clientEventInFlight) {
+		return false;
+	}
+	event.insert(u"action"_q, u"touch"_q);
+	Instance().clientEventInFlight = true;
+	const auto result = Call(u"player_menu"_q, event);
+	Instance().clientEventInFlight = false;
+	return result.toBool();
+}
+
+QJsonObject PlayerDisplay(
+        const QString &title,
+        const QString &performer,
+        int64 positionMs,
+        int64 durationMs,
+        bool trackChanged) {
+    if (!Instance().started) {
+        return {};
+    }
+    return Call(u"player_menu"_q, QJsonObject{
+        { u"action"_q, trackChanged ? u"track"_q : u"progress"_q },
+        { u"title"_q, title },
+        { u"performer"_q, performer },
+        { u"position_ms"_q, double(positionMs) },
+        { u"duration_ms"_q, double(durationMs) },
+    }).toObject();
 }
 
 void NotifyPlayerShown(bool shown) {
@@ -3205,14 +4566,27 @@ bool HasUiHook(const QString &kind) {
 	return !UiHooks.empty() && UiHooks.contains(kind) && Instance().started;
 }
 
-std::optional<QString> UiHookText(
+QJsonObject ChatHeaderLayout(PeerData *peer, QJsonObject input) {
+	auto &state = Instance();
+	if (!peer || state.uiHookInFlight || !HasUiHook(u"chat_layout"_q)) {
+		return {};
+	}
+	input.insert(u"kind"_q, u"chat_layout"_q);
+	input.insert(u"dialog_id"_q, double(DialogId(peer)));
+	state.uiHookInFlight = true;
+	const auto result = Call(u"ui_hook"_q, input);
+	state.uiHookInFlight = false;
+	return result.toObject();
+}
+
+static QJsonValue UiHookValue(
 		const QString &kind,
 		HistoryItem *item,
 		PeerData *peer,
 		const QString &text) {
 	auto &state = Instance();
 	if (!HasUiHook(kind) || state.uiHookInFlight) {
-		return std::nullopt;
+		return {};
 	}
 	auto args = QJsonObject{
 		{ u"kind"_q, kind },
@@ -3227,6 +4601,15 @@ std::optional<QString> UiHookText(
 	state.uiHookInFlight = true;
 	const auto result = Call(u"ui_hook"_q, args);
 	state.uiHookInFlight = false;
+	return result;
+}
+
+std::optional<QString> UiHookText(
+		const QString &kind,
+		HistoryItem *item,
+		PeerData *peer,
+		const QString &text) {
+	const auto result = UiHookValue(kind, item, peer, text);
 	if (!result.isString()) {
 		return std::nullopt;
 	}
@@ -3412,6 +4795,25 @@ void TrimMemory(bool aggressive) {
 			bySpec.clear();
 		}
 	}
+}
+
+TextWithEntities VoiceTranscription(
+		not_null<HistoryItem*> item,
+		const QString &text) {
+	const auto result = UiHookValue(u"voice_text"_q, item, nullptr, text);
+	if (!result.isObject()) {
+		return { text };
+	}
+	const auto data = result.toObject();
+	const auto value = data.value(u"text"_q).toString(text);
+	auto entities = EntitiesFromJsonArray(data.value(u"entities"_q).toArray());
+	for (const auto &entity : entities) {
+		if (entity.offset() < 0 || entity.offset() > value.size()
+			|| entity.length() > value.size() - entity.offset()) {
+			return { text };
+		}
+	}
+	return { value, std::move(entities) };
 }
 
 bool InterceptLocalUrl(const QString &url) {

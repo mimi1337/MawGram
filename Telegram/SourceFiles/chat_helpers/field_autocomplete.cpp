@@ -11,6 +11,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/history_view_element.h"
 
 #include "extera/extera_config.h"
+#include "extera/extera_plugins.h"
+#include <QtCore/QUuid>
+#include <QtCore/QPointer>
 
 #include "api/api_chat_participants.h"
 #include "api/api_common.h"
@@ -247,6 +250,7 @@ struct FieldAutocomplete::BotCommandRow {
 	Ui::PeerUserpicView userpic;
 	Ui::Text::String descriptionText;
 	bool ephemeral = false;
+	QString exdQuery;
 };
 
 FieldAutocomplete::FieldAutocomplete(
@@ -259,6 +263,26 @@ FieldAutocomplete::FieldAutocomplete(
 , _st(stOverride ? *stOverride : st::defaultEmojiPan)
 , _scroll(this)
 , _ephemeralHintTimer([=] { showPendingEphemeralHint(); }) {
+	_exdMentionField = QUuid::createUuid().toString();
+	Extera::Plugins::MentionUpdates(
+	) | rpl::on_next([=](const QJsonObject &payload) {
+		if (_exdMentionToken.isEmpty()
+			|| _exdMentionToken != payload.value(u"token"_q).toString()
+			|| !Extera::Plugins::HasUiHook(u"mention_search"_q)) {
+			return;
+		}
+		if (!_exdCommandQuery.isEmpty() && payload.value(u"commands"_q).isArray()) {
+			exdShowCommands(payload.value(u"commands"_q).toArray());
+			return;
+		}
+		if (_type != Type::Mentions || !payload.value(u"ids"_q).isArray()) {
+			return;
+		}
+		auto rows = base::take(_mrows);
+		exdApplyMentions(rows, payload.value(u"ids"_q).toArray());
+		rowsUpdated(std::move(rows), HashtagRows(), BotCommandRows(), StickerRows(), false);
+	}, lifetime());
+
 	hide();
 
 	_scroll->setGeometry(rect());
@@ -368,7 +392,78 @@ auto FieldAutocomplete::choosingProcesses() const
 	});
 }
 
-FieldAutocomplete::~FieldAutocomplete() = default;
+FieldAutocomplete::~FieldAutocomplete() {
+	exdEndMentionSearch();
+}
+
+void FieldAutocomplete::exdEndMentionSearch() {
+	_exdCommandQuery.clear();
+	if (_exdMentionToken.isEmpty()) {
+		return;
+	}
+	const auto token = base::take(_exdMentionToken);
+	[[maybe_unused]] const auto cleared = Extera::Plugins::MentionEvent(QJsonObject{
+		{ u"action"_q, u"clear"_q },
+		{ u"field"_q, _exdMentionField },
+		{ u"token"_q, token },
+		{ u"dialog_id"_q, 0 },
+	});
+}
+
+void FieldAutocomplete::exdShowCommands(const QJsonArray &commands) {
+	auto rows = BotCommandRows();
+	const auto self = _session->user();
+	for (const auto &value : commands) {
+		const auto item = value.toObject();
+		const auto command = item.value(u"text"_q).toString();
+		if (!command.startsWith(_exdCommandQuery, Qt::CaseInsensitive)
+			|| !command.startsWith('.')
+			|| command.size() > 128
+			|| command.contains('\n')
+			|| command.contains('\r')) {
+			continue;
+		}
+		rows.push_back({
+			.user = self,
+			.command = command,
+			.description = item.value(u"help"_q).toString().left(256),
+			.userpic = self->activeUserpicView(),
+			.exdQuery = _exdCommandQuery,
+		});
+		if (rows.size() == 100) {
+			break;
+		}
+	}
+	rowsUpdated(MentionRows(), HashtagRows(), std::move(rows), StickerRows(), true);
+}
+
+void FieldAutocomplete::exdApplyMentions(MentionRows &rows, const QJsonArray &ids) {
+	auto result = MentionRows();
+	auto seen = base::flat_set<int64>();
+	for (const auto &value : ids) {
+		const auto id = value.toInteger();
+		if (id <= 0 || !seen.emplace(id).second) {
+			continue;
+		}
+		const auto user = _session->data().userLoaded(UserId(id));
+		if (!user || user->isInaccessible()) {
+			continue;
+		}
+		const auto it = ranges::find_if(rows, [&](const MentionRow &row) {
+			return row.user == user;
+		});
+		if (it != end(rows)) {
+			result.push_back(std::move(*it));
+		} else {
+			result.push_back({
+				.user = user,
+				.source = MentionRow::Source::MentionCandidate,
+				.userpic = user->activeUserpicView(),
+			});
+		}
+	}
+	rows = std::move(result);
+}
 
 void FieldAutocomplete::paintEvent(QPaintEvent *e) {
 	auto p = Painter(this);
@@ -403,6 +498,34 @@ void FieldAutocomplete::showFiltered(
 		not_null<PeerData*> peer,
 		QString query,
 		bool addInlineBots) {
+	_exdCommandQuery.clear();
+	if (!query.isEmpty() && Extera::Plugins::HasUiHook(u"mention_search"_q)) {
+		const auto guard = QPointer<FieldAutocomplete>(this);
+		const auto token = _exdMentionToken = QUuid::createUuid().toString();
+		const auto response = Extera::Plugins::MentionEvent(QJsonObject{
+			{ u"action"_q, u"query"_q },
+			{ u"field"_q, _exdMentionField },
+			{ u"token"_q, token },
+			{ u"dialog_id"_q, double(Extera::Plugins::DialogId(peer)) },
+			{ u"query"_q, query },
+		});
+		if (!guard || _exdMentionToken != token) {
+			return;
+		}
+		if (query.startsWith('.')) {
+			_exdCommandQuery = query;
+			_emoji = nullptr;
+			_type = Type::BotCommands;
+			_filter = query;
+			exdShowCommands(response.value(u"commands"_q).toArray());
+			return;
+		}
+		query = response.value(u"cancelled"_q).toBool()
+			? QString()
+			: response.value(u"query"_q).toString(query);
+	} else {
+		exdEndMentionSearch();
+	}
 	_chat = peer->asChat();
 	_user = peer->asUser();
 	_channel = peer->asChannel();
@@ -891,6 +1014,38 @@ void FieldAutocomplete::updateFiltered(bool resetScroll) {
 			}
 			if (!brows.empty()) {
 				brows.insert(begin(brows), { .user = self }); // Edit.
+			}
+		}
+	}
+	if (_type == Type::Mentions && !_exdMentionToken.isEmpty()
+		&& Extera::Plugins::HasUiHook(u"mention_search"_q)) {
+		const auto peer = _chat ? static_cast<PeerData*>(_chat)
+			: _channel ? static_cast<PeerData*>(_channel)
+			: static_cast<PeerData*>(_user);
+		if (peer) {
+			auto users = QJsonArray();
+			for (const auto &row : mrows) {
+				users.push_back(QJsonObject{
+					{ u"id"_q, double(Extera::Plugins::DialogId(row.user)) },
+					{ u"name"_q, row.user->name() },
+					{ u"username"_q, PrimaryUsername(row.user) },
+					{ u"bot"_q, row.user->isBot() },
+				});
+			}
+			const auto guard = QPointer<FieldAutocomplete>(this);
+			const auto token = _exdMentionToken;
+			const auto response = Extera::Plugins::MentionEvent(QJsonObject{
+				{ u"action"_q, u"results"_q },
+				{ u"field"_q, _exdMentionField },
+				{ u"token"_q, token },
+				{ u"dialog_id"_q, double(Extera::Plugins::DialogId(peer)) },
+				{ u"users"_q, users },
+			});
+			if (!guard || token != _exdMentionToken) {
+				return;
+			}
+			if (response.value(u"ids"_q).isArray()) {
+				exdApplyMentions(mrows, response.value(u"ids"_q).toArray());
 			}
 		}
 	}
@@ -1518,7 +1673,7 @@ void FieldAutocomplete::Inner::paintRows(Painter &p, QRect clip) {
 			}
 
 			auto toHighlight = row.command;
-			if (withUsername) {
+			if (withUsername && row.exdQuery.isEmpty()) {
 				toHighlight += '@' + PrimaryUsername(user);
 			}
 			user->loadUserpic();
@@ -1530,7 +1685,7 @@ void FieldAutocomplete::Inner::paintRows(Painter &p, QRect clip) {
 				width(),
 				st::mentionPhotoSize);
 
-			const auto commandText = '/' + toHighlight;
+			const auto commandText = row.exdQuery.isEmpty() ? ('/' + toHighlight) : toHighlight;
 
 			p.setPen(selected ? st::mentionNameFgOver : st::mentionNameFg);
 			p.setFont(st::semiboldFont);
@@ -1736,6 +1891,11 @@ bool FieldAutocomplete::Inner::chooseAtIndex(
 		if (index < _brows->size()) {
 			const auto user = _brows->at(index).user;
 			const auto &command = _brows->at(index).command;
+			const auto query = _brows->at(index).exdQuery;
+			if (!query.isEmpty()) {
+				_botCommandChosen.fire({ user, command, method, query });
+				return true;
+			}
 			const auto commandString = u"/%1%2"_q.arg(
 				command,
 				commandsWithUsername()
@@ -2197,6 +2357,16 @@ void InitFieldAutocomplete(
 		if (!features().autocompleteCommands) {
 			return;
 		}
+		if (!data.exdQuery.isEmpty()) {
+			auto cursor = field->textCursor();
+			if (!cursor.hasSelection() && field->getLastText() == data.exdQuery
+				&& cursor.atEnd()) {
+				cursor.select(QTextCursor::Document);
+				cursor.insertText(data.command + ' ');
+				field->setTextCursor(cursor);
+			}
+			return;
+		}
 		using Method = FieldAutocompleteChooseMethod;
 		const auto byTab = (data.method == Method::ByTab);
 		const auto shortcut = data.user->isSelf();
@@ -2240,6 +2410,14 @@ void InitFieldAutocomplete(
 	const auto check = [=] {
 		auto parsed = ParseMentionHashtagBotCommandQuery(field, features());
 		if (parsed.query.isEmpty()) {
+			if (features().autocompleteCommands && Extera::Plugins::HasUiHook(u"mention_search"_q)) {
+				const auto text = field->getLastText();
+				if (text.startsWith('.') && text.size() <= 128 && !text.contains(' ')
+					&& !text.contains('\n') && field->textCursor().atEnd()) {
+					raw->showFiltered(peer, text, true);
+					return;
+				}
+			}
 		} else if (parsed.query[0] == '#'
 			&& cRecentWriteHashtags().isEmpty()
 			&& cRecentSearchHashtags().isEmpty()) {

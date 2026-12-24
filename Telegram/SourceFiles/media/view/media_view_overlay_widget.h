@@ -446,6 +446,12 @@ private:
 	void displayFinished(anim::activation activation);
 	void redisplayContent();
 	void findCurrent();
+	void exdViewerIndex();
+	void exdViewerPlayback();
+	bool _exdViewerPlaying = false;
+	bool _exdViewerFullscreen = false;
+	QString _exdViewerToken;
+	QString _exdViewerKey;
 
 	void updateCursor();
 	void setZoomLevel(

@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/view/media_view_overlay_widget.h"
 
 #include "extera/maw_media_filter.h"
+#include "extera/extera_plugins.h"
 
 #include "extera/extera_config.h"
 #include "extera/maw_motion.h"
@@ -141,6 +142,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QScreen>
 
 #include <kurlmimedata.h>
+#include <QtCore/QUuid>
 
 namespace Media {
 namespace View {
@@ -701,6 +703,22 @@ OverlayWidget::OverlayWidget()
 	updateSpeedBoost();
 	return isSpeedBoostShown();
 }) {
+	Extera::Plugins::ViewerCommands(
+	) | rpl::on_next([=](const QJsonObject &command) {
+		if (!_session || _stories || isHidden() || _exdViewerToken.isEmpty()
+			|| _exdViewerToken != command.value(u"token"_q).toString()) {
+			return;
+		}
+		const auto action = command.value(u"action"_q).toString();
+		if (action == u"close"_q) {
+			close();
+		} else if (action == u"index"_q && _index) {
+			const auto index = command.value(u"value"_q).toInt(-1);
+			if (index >= 0 && index != *_index) {
+				moveToNext(index - *_index);
+			}
+		}
+	}, lifetime());
 	_layerBg->setStyleOverrides(&st::groupCallBox, &st::groupCallLayerBox);
 	_layerBg->setHideByBackgroundClick(true);
 
@@ -2264,6 +2282,27 @@ void OverlayWidget::refreshPollVotersWidgetGeometry() {
 
 void OverlayWidget::fillContextMenuActions(
 		const Ui::Menu::MenuCallback &addAction) {
+	if (!_stories && !_exdViewerToken.isEmpty()) {
+		const auto token = _exdViewerToken;
+		const auto items = Extera::Plugins::ViewerEvent(QJsonObject{
+			{ u"action"_q, u"menu"_q },
+			{ u"token"_q, token },
+		});
+		for (const auto &value : items) {
+			const auto item = value.toObject();
+			const auto id = item.value(u"id"_q).toInt();
+			const auto title = item.value(u"text"_q).toString();
+			if (!title.isEmpty()) {
+				addAction(title, [=] {
+					[[maybe_unused]] const auto clicked = Extera::Plugins::ViewerEvent(QJsonObject{
+						{ u"action"_q, u"click"_q },
+						{ u"token"_q, token },
+						{ u"id"_q, id },
+					});
+				}, nullptr);
+			}
+		}
+	}
 	if (_message && _message->isSponsored()) {
 		if (const auto window = findWindow()) {
 			const auto show = window->uiShow();
@@ -3084,6 +3123,11 @@ void OverlayWidget::clearSession() {
 }
 
 OverlayWidget::~OverlayWidget() {
+	// These animations are static and their callbacks use this widget.
+	auto &motion = MediaMotion();
+	motion.openZoom.stop();
+	motion.slideSwitch.stop();
+
 	clearSession();
 
 	// Otherwise dropdownHidden() may be called from the destructor.
@@ -4596,6 +4640,14 @@ not_null<QWidget*> OverlayWidget::widget() const {
 
 void OverlayWidget::hide() {
 	gMawSharedMediaTypeOverride.reset();
+	if (!_exdViewerToken.isEmpty()) {
+		const auto token = base::take(_exdViewerToken);
+		_exdViewerKey.clear();
+		[[maybe_unused]] const auto closed = Extera::Plugins::ViewerEvent(QJsonObject{
+			{ u"action"_q, u"close"_q },
+			{ u"token"_q, token },
+		});
+	}
 	clearBeforeHide();
 	applyHideWindowWorkaround();
 	_window->hide();
@@ -4639,6 +4691,18 @@ void OverlayWidget::show(OpenRequest request) {
 	const auto contextPeer = request.peer();
 	const auto contextTopicRootId = request.topicRootId();
 	const auto contextMonoforumPeerId = request.monoforumPeerId();
+	if (!story && !call && Extera::Plugins::InterceptClientEvent(
+			u"media_view_open"_q,
+			contextItem,
+			QJsonObject{
+				{ u"dialog_id"_q, contextItem
+					? double(Extera::Plugins::DialogId(contextItem->history()->peer))
+					: contextPeer ? double(Extera::Plugins::DialogId(contextPeer)) : 0. },
+				{ u"photo"_q, photo != nullptr },
+				{ u"document"_q, document != nullptr },
+			})) {
+		return;
+	}
 	_drawButtonEnabled = request.showDrawButton();
 	if (!request.continueStreaming() && !request.startTime() && !_reShow) {
 		if (_message && (_message == contextItem)) {
@@ -5065,14 +5129,15 @@ void OverlayWidget::displayFinished(anim::activation activation) {
 		_helper->beforeShow(_fullscreen);
 		moveToScreen();
 		showAndActivate();
-	} else if (activation == anim::activation::background) {
-		return;
-	} else if (isMinimized()) {
-		_helper->beforeShow(_fullscreen);
-		showAndActivate();
-	} else {
-		activate();
+	} else if (activation != anim::activation::background) {
+		if (isMinimized()) {
+			_helper->beforeShow(_fullscreen);
+			showAndActivate();
+		} else {
+			activate();
+		}
 	}
+	exdViewerIndex();
 }
 
 void OverlayWidget::showAndActivate() {
@@ -6125,6 +6190,7 @@ void OverlayWidget::playbackToggleFullScreen() {
 		return;
 	}
 	_fullScreenVideo = !_fullScreenVideo;
+	exdViewerPlayback();
 	if (_fullScreenVideo) {
 		_fullScreenZoomCache = _zoom;
 	}
@@ -6177,9 +6243,29 @@ void OverlayWidget::playbackPauseMusic() {
 	Player::instance()->pause(AudioMsgId::Type::Song);
 }
 
+void OverlayWidget::exdViewerPlayback() {
+	if (!_session || _stories || isHidden() || _exdViewerToken.isEmpty()) {
+		return;
+	}
+	const auto playing = _streamed && !_streamed->instance.player().paused()
+		&& !_streamed->instance.player().finished();
+	if (_exdViewerPlaying == playing && _exdViewerFullscreen == _fullScreenVideo) {
+		return;
+	}
+	_exdViewerPlaying = playing;
+	_exdViewerFullscreen = _fullScreenVideo;
+	[[maybe_unused]] const auto result = Extera::Plugins::ViewerEvent(QJsonObject{
+		{ u"action"_q, u"playback"_q },
+		{ u"token"_q, _exdViewerToken },
+		{ u"fullscreen"_q, _fullScreenVideo },
+		{ u"playing"_q, playing },
+	});
+}
+
 void OverlayWidget::updatePlaybackState() {
 	Expects(_streamed != nullptr);
 
+	exdViewerPlayback();
 	refreshSystemMediaControls();
 	if (!_streamed->controls && !_stories) {
 		return;
@@ -9121,6 +9207,55 @@ void OverlayWidget::updateSaveMsg() {
 	update(_saveMsg);
 }
 
+void OverlayWidget::exdViewerIndex() {
+	if (!_session || _stories || isHidden() || (!_document && !_photo)
+		|| !Extera::Plugins::HasUiHook(u"media_view_open"_q)) {
+		return;
+	}
+	if (_exdViewerToken.isEmpty()) {
+		_exdViewerToken = QUuid::createUuid().toString();
+	}
+	const auto peer = _message ? _message->history()->peer.get() : _peer;
+	const auto dialog = peer ? Extera::Plugins::DialogId(peer) : int64(0);
+	const auto index = _index.value_or(0);
+	const auto loaded = _sharedMediaData ? int(_sharedMediaData->size())
+		: _userPhotosData ? int(_userPhotosData->size())
+		: _fullCount.value_or(index + 1);
+	const auto count = _fullCount.value_or(loaded);
+	const auto offset = _fullIndex.value_or(index) - index;
+	const auto video = _document && (_document->isVideoFile() || _document->isVideoMessage());
+	const auto photoId = _photo ? QString::number(_photo->id) : QString();
+	const auto key = QString::number(dialog)
+		+ '/' + QString::number(index)
+		+ '/' + QString::number(count)
+		+ '/' + photoId
+		+ '/' + (_document ? QString::number(_document->id) : QString())
+		+ '/' + QString::number(_message ? _message->id.bare : 0)
+		+ '/' + QString::number(loaded)
+		+ '/' + QString::number(offset);
+	if (_exdViewerKey == key) {
+		return;
+	}
+	_exdViewerKey = key;
+	_exdViewerPlaying = _streamed && !_streamed->instance.player().paused()
+		&& !_streamed->instance.player().finished();
+	_exdViewerFullscreen = _fullScreenVideo;
+	[[maybe_unused]] const auto shown = Extera::Plugins::ViewerEvent(QJsonObject{
+		{ u"action"_q, u"index"_q },
+		{ u"token"_q, _exdViewerToken },
+		{ u"index"_q, index },
+		{ u"count"_q, count },
+		{ u"dialog_id"_q, double(dialog) },
+		{ u"photo_id"_q, photoId },
+		{ u"avatar"_q, !_message && _peer && _photo },
+		{ u"video"_q, video },
+		{ u"loaded"_q, loaded },
+		{ u"offset"_q, offset },
+		{ u"fullscreen"_q, _exdViewerFullscreen },
+		{ u"playing"_q, _exdViewerPlaying },
+	}, _message);
+}
+
 void OverlayWidget::findCurrent() {
 	using namespace rpl::mappers;
 	if (_instantViewMediaData) {
@@ -9160,6 +9295,7 @@ void OverlayWidget::findCurrent() {
 	} else {
 		_index = _fullIndex = _fullCount = std::nullopt;
 	}
+	exdViewerIndex();
 }
 
 void OverlayWidget::updateHeader() {

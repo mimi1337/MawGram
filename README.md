@@ -246,6 +246,9 @@ MawGram поддерживает движок плагинов форматов 
 - [certifi](https://github.com/certifi/python-certifi): MPL-2.0
 - [exteraGram](https://github.com/exteraSquad/exteraGram): GPL-2.0
 - [AyuGram Desktop](https://github.com/AyuGram/AyuGramDesktop): GPL-3.0
+- [NoxGram](https://github.com/levitskyyy/NoxGram): ghost and spy mode features, GPL-3.0
+- [SereinGram](https://github.com/eltavine/SereinGram): ghost mode exceptions and link cleaning, GPL-3.0
+- [KangramX](https://github.com/alissonlauffer/KangramX): idea of pausing music while recording, no code used, GPL-2.0
 
 </details>
 

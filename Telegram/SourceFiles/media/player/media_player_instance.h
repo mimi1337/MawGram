@@ -172,6 +172,8 @@ public:
 		return _trackChanged.events();
 	}
 
+	[[nodiscard]] std::vector<FullMsgId> loadedPlaylist(
+		AudioMsgId::Type type) const;
 	[[nodiscard]] rpl::producer<> playlistChanges(
 		AudioMsgId::Type type) const;
 

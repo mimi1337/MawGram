@@ -436,6 +436,7 @@ public:
 	void exteraRemember(PeerId peerId, MsgId id, const MTPMessage &message);
 	void exteraMarkDeleted(FullMsgId id);
 	void exteraClearDeleted();
+	void exteraClearDeleted(PeerId peerId);
 	void exdRememberEdit(FullMsgId id, TimeId date, const QString &text);
 	[[nodiscard]] std::vector<std::pair<TimeId, QString>> exdEditsFor(
 		FullMsgId id);

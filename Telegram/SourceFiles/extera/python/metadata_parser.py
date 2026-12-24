@@ -12,7 +12,7 @@ class PluginMetadataError(Exception):
 
 _METADATA_KEYS = (
     "__id__", "__name__", "__description__", "__author__", "__version__",
-    "__icon__", "__app_version__", "__sdk_version__", "__min_version__",
+    "__icon__", "__app_version__", "__sdk_version__", "__min_version__", "__desktop_min_version__",
     "__beta__", "__requirements__", "__permissions__", "__desktop__", "__ported_from__", "__desktop_os__",
 )
 
@@ -43,7 +43,7 @@ def _file_key(path: str):
 
 
 def read_source(path: str) -> str:
-    with open(path, "r", encoding="utf-8") as handle:
+    with open(path, "r", encoding="utf-8-sig") as handle:
         return handle.read()
 
 
@@ -166,6 +166,7 @@ def _read_metadata_uncached(path: str) -> Dict[str, Any]:
         "desktop": bool(constants.get("__desktop__", False)),
         "ported_from": str(constants.get("__ported_from__") or ""),
         "desktop_os": str(constants.get("__desktop_os__") or ""),
+        "desktop_min_version": str(constants.get("__desktop_min_version__") or ""),
     }
 
 

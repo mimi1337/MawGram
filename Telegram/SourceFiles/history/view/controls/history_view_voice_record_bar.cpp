@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/controls/history_view_voice_record_bar.h"
+#include "extera/extera_config.h"
 
 #include "api/api_send_progress.h"
 #include "base/event_filter.h"
@@ -2141,6 +2142,33 @@ VoiceRecordBar::~VoiceRecordBar() {
 	if (isActive()) {
 		stopRecording(StopType::Cancel);
 	}
+	resumeMusic();
+}
+
+void VoiceRecordBar::pauseMusic() {
+	using namespace ::Media::Player;
+
+	const auto state = instance()->getState(AudioMsgId::Type::Song);
+	if (Extera::Bool(u"maw_pause_on_record"_q)
+		&& state.id
+		&& !IsPausedOrPausing(state.state)
+		&& !IsStoppedOrStopping(state.state)) {
+		_musicPaused = state.id;
+		instance()->pause(AudioMsgId::Type::Song);
+	}
+}
+
+void VoiceRecordBar::resumeMusic() {
+	using namespace ::Media::Player;
+
+	const auto id = base::take(_musicPaused);
+	if (!id) {
+		return;
+	}
+	const auto state = instance()->getState(AudioMsgId::Type::Song);
+	if ((state.id == id) && IsPausedOrPausing(state.state)) {
+		instance()->play(AudioMsgId::Type::Song);
+	}
 }
 
 void VoiceRecordBar::updateMessageGeometry() {
@@ -2612,6 +2640,8 @@ void VoiceRecordBar::startRecording() {
 			return;
 		}
 
+		pauseMusic();
+
 		_lockShowing = true;
 		startRedCircleAnimation();
 
@@ -2828,6 +2858,7 @@ void VoiceRecordBar::stop(bool send) {
 
 void VoiceRecordBar::finish() {
 	_recordingLifetime.destroy();
+	resumeMusic();
 	_lockShowing = false;
 	_inField = false;
 	_redCircleProgress = 0.;

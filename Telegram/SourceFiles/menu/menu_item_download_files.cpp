@@ -101,7 +101,11 @@ void AddAction(
 					File::ShowInFolder(lastPath);
 					return false;
 				};
-				controller->showToast({
+				const auto strong = weak.get();
+				if (!strong) {
+					return;
+				}
+				strong->showToast({
 					.text = (photos.size() > 1
 							? tr::lng_mediaview_saved_images_to
 							: tr::lng_mediaview_saved_to)(

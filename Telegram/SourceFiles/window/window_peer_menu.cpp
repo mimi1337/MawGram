@@ -6,10 +6,14 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/window_peer_menu.h"
+#include "extera/extera_config.h"
 #include "extera/extera_cross_send.h"
+#include "extera/extera_plugins.h"
 #include "extera/extera_streamer.h"
 #include "extera/extera_plugins_ui.h"
+#include "extera/maw_ghost.h"
 #include "extera/maw_quick_chats_bar.h"
+#include "extera/maw_spy.h"
 #include "extera/maw_video_bg.h"
 
 #include "base/call_delayed.h"
@@ -2018,6 +2022,22 @@ void Filler::fillHistoryActions() {
 				: tr::lng_exd_wallpaper_this_chat(tr::now),
 			[=] { Maw::VideoBg::ShowChatWallpaperBox(controller, peer); },
 			&st::menuIconPhoto);
+		if (Maw::Spy::HasDeleted(peer)) {
+			_addAction(tr::lng_maw_spy_deleted_title(tr::now), [=] {
+				Maw::Spy::ShowDeletedBox(controller, peer);
+			}, &st::menuIconDelete);
+		}
+		const auto exception = Maw::Ghost::IsException(peer);
+		if (exception || (Extera::GhostActive() && !peer->isSelf())) {
+			_addAction(
+				(exception
+					? tr::lng_maw_ghost_exception_remove(tr::now)
+					: tr::lng_maw_ghost_exception_add(tr::now)),
+				[=] { Maw::Ghost::SetException(peer, !exception); },
+				(exception
+					? &st::menuIconUserHide
+					: &st::menuIconUserShow));
+		}
 	}
 	addReport();
 	addClearHistory();
@@ -2044,9 +2064,12 @@ void Filler::fillHistoryActions() {
 		});
 	}
 	if (_peer) {
-		auto items = std::vector<std::pair<QString, Fn<void()>>>();
-		Extera::Plugins::AddChatMenuItems([&](QString text, Fn<void()> handler) {
-			items.emplace_back(std::move(text), std::move(handler));
+		auto items = std::vector<std::tuple<QString, Fn<void()>, const style::icon*>>();
+		Extera::Plugins::AddChatMenuItems([&](
+				QString text,
+				Fn<void()> handler,
+				const style::icon *icon) {
+			items.emplace_back(std::move(text), std::move(handler), icon);
 		}, _peer);
 		if (!items.empty()) {
 			_addAction(PeerMenuCallback::Args{
@@ -2054,8 +2077,11 @@ void Filler::fillHistoryActions() {
 				.handler = nullptr,
 				.icon = &st::exteraIconPlugins,
 				.fillSubmenu = [&](not_null<Ui::PopupMenu*> menu) {
-					for (const auto &[text, handler] : items) {
-						menu->addAction(text, handler, &st::menuIconBotCommands);
+					for (const auto &[text, handler, icon] : items) {
+						menu->addAction(
+							text,
+							handler,
+							icon ? icon : &st::menuIconBotCommands);
 					}
 				},
 			});
@@ -2066,12 +2092,18 @@ void Filler::fillHistoryActions() {
 void Filler::fillProfileActions() {
 	addTTLSubmenu(true);
 	if (_peer) {
-		auto items = std::vector<std::pair<QString, Fn<void()>>>();
-		Extera::Plugins::AddProfileMenuItems([&](QString text, Fn<void()> handler) {
-			items.emplace_back(std::move(text), std::move(handler));
+		auto items = std::vector<std::tuple<QString, Fn<void()>, const style::icon*>>();
+		Extera::Plugins::AddProfileMenuItems([&](
+				QString text,
+				Fn<void()> handler,
+				const style::icon *icon) {
+			items.emplace_back(std::move(text), std::move(handler), icon);
 		}, _peer);
-		for (auto &[text, handler] : items) {
-			_addAction(text, std::move(handler), &st::menuIconBotCommands);
+		for (auto &[text, handler, icon] : items) {
+			_addAction(
+				text,
+				std::move(handler),
+				icon ? icon : &st::menuIconBotCommands);
 		}
 	}
 	addSupportInfo();
@@ -3245,6 +3277,12 @@ base::weak_qptr<Ui::BoxContent> ShowForwardMessagesBox(
 	const auto session = &show->session();
 	const auto owner = &session->data();
 	const auto itemsList = owner->idsToItems(draft.ids);
+	if (Extera::Plugins::InterceptClientEvent(
+			u"forward"_q,
+			itemsList.empty() ? nullptr : itemsList.front().get(),
+			QJsonObject{ { u"count"_q, int(itemsList.size()) } })) {
+		return {};
+	}
 	const auto msgIds = owner->itemsToIds(itemsList);
 	const auto sendersCount = ItemsForwardSendersCount(itemsList);
 	const auto captionsCount = ItemsForwardCaptionsCount(itemsList);

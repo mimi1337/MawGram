@@ -18,6 +18,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer_values.h" // Data::AmPremiumValue.
 #include "data/data_premium_limits.h"
 #include "data/data_session.h"
+#include "extera/extera_plugins.h"
 #include "data/data_unread_value.h"
 #include "data/data_user.h"
 #include "lang/lang_keys.h"
@@ -234,8 +235,9 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 		const auto &list = session->data().chatsFilters().list();
 		auto includeMuted = Data::IncludeMutedCounterFoldersValue();
 		for (auto i = 0; i < list.size(); i++) {
+			const auto filterId = list[i].id();
 			rpl::combine(
-				Data::UnreadStateValue(session, list[i].id()),
+				Data::UnreadStateValue(session, filterId),
 				rpl::duplicate(includeMuted)
 			) | rpl::on_next([=](
 					const Dialogs::UnreadState &state,
@@ -246,7 +248,17 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 				const auto count = (chats + state.marks)
 					- (includeMuted ? 0 : muted);
 				const auto isMuted = includeMuted && (count == muted);
-				slider->setUnreadCount(i, count, isMuted);
+				auto displayed = count;
+				if (Extera::Plugins::HasUiHook(u"filter_tab"_q)) {
+					const auto result = Extera::Plugins::FilterTabsEvent({
+						{ u"id"_q, double(filterId) },
+						{ u"count"_q, count },
+					});
+					displayed = std::max(
+						result.value(u"count"_q).toInt(count),
+						0);
+				}
+				slider->setUnreadCount(i, displayed, isMuted);
 				slider->fitWidthToSections();
 			}, state->reorderLifetime);
 		}
@@ -385,10 +397,19 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 			return On(PowerSaving::kEmojiChat)
 				|| controller->isGifPausedAtLeastFor(pauseLevel);
 		};
+		const auto custom = (trackActiveFilterAndUnreadAndReorder
+			&& Extera::Plugins::HasUiHook(u"filter_tab"_q))
+			? Extera::Plugins::FilterTabsEvent({ { u"rebuild"_q, true } })
+			: QJsonObject();
 		const auto sectionsChanged = slider->setSectionsAndCheckChanged(
 			ranges::views::all(
 				list
-			) | ranges::views::transform([](const Data::ChatFilter &filter) {
+			) | ranges::views::transform([&](const Data::ChatFilter &filter) {
+				const auto replaced = custom.value(
+					QString::number(filter.id()));
+				if (replaced.isString()) {
+					return TextWithEntities{ replaced.toString() };
+				}
 				auto title = filter.title();
 				return title.text.empty()
 					? TextWithEntities{ tr::lng_filters_all_short(tr::now) }
@@ -515,6 +536,8 @@ not_null<Ui::RpWidget*> AddChatFiltersTabsStrip(
 	rpl::combine(
 		session->data().chatsFilters().changed(),
 		Data::AmPremiumValue(session) | rpl::to_empty
+	) | rpl::on_next(rebuild, wrap->lifetime());
+	Extera::Plugins::FilterTabsChanges(
 	) | rpl::on_next(rebuild, wrap->lifetime());
 	Core::App().settings().chatFiltersTabsModeValue(
 	) | rpl::on_next([=](ChatsFiltersTabsMode mode) {

@@ -66,6 +66,12 @@
   - Навигация слева: `window/window_filters_menu.cpp` — активный пункт в форме 10-лепестковой «печеньки» (`ScallopedCookiePath`).
 - **Логотип MawGram**: ресурсы лежат в `Telegram/Resources/art/mawgram.png` и `logo_256.png` (`:/gui/art/mawgram.png`, `:/gui/art/logo_256.png`). Логотип в центре QR-кода входа задаётся в `Telegram/SourceFiles/intro/intro_qr.cpp` (`TelegramLogoImage()`).
 
+### Призрак и сохранение удалённых (`Telegram/SourceFiles/extera/maw_ghost.h/.cpp`, `maw_spy.h/.cpp`)
+- В местах отправки прочтений, «печатает» и просмотров историй проверять `Maw::Ghost::HidesRead/HidesTyping/HidesStories(peer)`, а не `Extera::Ghost*()`: только они учитывают исключения для чатов.
+- Отправить отчёт о прочтении при включённом призраке: `Maw::Ghost::ReadOnServer(item)` или `ReadOnServer(history)`.
+- Отложенная отправка призрака помечается `SendOptions::mawGhostScheduled`; для неё не открывается раздел отложенных сообщений.
+- Файлы удалённых сообщений: `tdata/exd_deleted/<user>/media/<peer>/<msg>.<ext>`, время удаления: `<peer>.times`.
+
 ---
 
 ## 4. Известные грабли (не ломать!)

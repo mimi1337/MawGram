@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/popup_menu.h"
 #include "styles/style_menu_icons.h"
 #include "extera/extera_update.h"
+#include "extera/extera_plugins.h"
 #include "extera/exd_update_box.h"
 #include "extera/maw_glass.h"
 
@@ -316,6 +317,10 @@ Widget::Widget(
 	controller->activeChatsFilter(
 	) | rpl::on_next([=](FilterId id) {
 		switchToChatsFilter(id);
+		[[maybe_unused]] const auto changed = Extera::Plugins::InterceptClientEvent(
+			u"filter_tab"_q,
+			nullptr,
+			QJsonObject{ { u"id"_q, double(id) } });
 	}, lifetime());
 	rpl::combine(
 		_scroll->heightValue(),
@@ -1981,6 +1986,11 @@ void Widget::updateHasFocus(
 	}
 	if (_searchHasFocus != has) {
 		_searchHasFocus = has;
+		[[maybe_unused]] const auto ignored
+			= Extera::Plugins::InterceptClientEvent(
+				u"dialogs_search"_q,
+				nullptr,
+				QJsonObject{ { u"show"_q, has } });
 		if (_postponeProcessSearchFocusChange) {
 			return;
 		} else if (has) {
@@ -3770,6 +3780,13 @@ void Widget::searchReceived(
 	process->requestId = 0;
 	listScrollUpdated();
 	update();
+	[[maybe_unused]] const auto notified = Extera::Plugins::InterceptClientEvent(
+		u"dialogs_results"_q,
+		nullptr,
+		QJsonObject{
+			{ u"query"_q, _searchState.query },
+			{ u"count"_q, fullCount },
+		});
 }
 
 void Widget::peerSearchReceived(Api::PeerSearchResult result) {
@@ -3954,6 +3971,20 @@ QString Widget::validateSearchQuery() {
 void Widget::applySearchUpdate() {
 	auto copy = _searchState;
 	copy.query = validateSearchQuery();
+	if (copy.query != _searchState.query && !copy.query.isEmpty()) {
+		const auto guard = QPointer<Widget>(this);
+		const auto query = Extera::Plugins::UiHookText(
+			u"dialogs_query"_q,
+			nullptr,
+			nullptr,
+			copy.query);
+		if (!guard) {
+			return;
+		}
+		if (query) {
+			copy.query = *query;
+		}
+	}
 	if (Ui::ScreenReaderModeActive() && !copy.query.isEmpty()) {
 		_searchEngaged = true;
 	}

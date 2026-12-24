@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/media/history_view_document.h"
 
 #include "base/random.h"
+#include "extera/extera_plugins.h"
 #include "lang/lang_keys.h"
 #include "lottie/lottie_icon.h"
 #include "storage/localstorage.h"
@@ -692,10 +693,12 @@ QSize Document::countOptimalSize() {
 				? tr::italic(tr::lng_audio_transcribe_long(tr::now))
 				: entry.failed
 				? tr::italic(tr::lng_attach_failed(tr::now))
-				: TextWithEntities{ entry.result }.append(
-					pending
-						? Ui::Text::LottieEmoji(descriptor)
-						: TextWithEntities());
+				: pending
+				? TextWithEntities{ entry.result }.append(
+					Ui::Text::LottieEmoji(descriptor))
+				: Extera::Plugins::VoiceTranscription(
+					_realParent,
+					entry.result);
 			voice->transcribe->setOpened(
 				!text.empty(),
 				creating ? Fn<void()>() : update);

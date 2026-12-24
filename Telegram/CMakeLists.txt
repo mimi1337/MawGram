@@ -2000,6 +2000,8 @@ PRIVATE
     extera/extera_update.cpp
     extera/exd_md3.cpp
     extera/exd_md3.h
+    extera/maw_ghost.cpp
+    extera/maw_ghost.h
     extera/maw_glass.cpp
     extera/maw_glass.h
     extera/maw_bass_sounds.cpp
@@ -2012,8 +2014,12 @@ PRIVATE
     extera/maw_optimization.h
     extera/maw_quick_chats_bar.cpp
     extera/maw_quick_chats_bar.h
+    extera/maw_links.cpp
+    extera/maw_links.h
     extera/maw_music_island.cpp
     extera/maw_music_island.h
+    extera/maw_spy.cpp
+    extera/maw_spy.h
     extera/maw_litegram.cpp
     extera/maw_litegram.h
     extera/maw_side_rail.cpp

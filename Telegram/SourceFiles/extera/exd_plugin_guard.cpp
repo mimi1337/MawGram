@@ -29,6 +29,9 @@
 #include <openssl/evp.h>
 #include <zlib.h>
 
+#include <memory>
+#include <mutex>
+
 namespace Exd::PluginGuard {
 namespace {
 
@@ -418,6 +421,8 @@ struct VectorStats {
 	float maxAvg = 0.f;
 	float maxMalware = 0.f;
 	float threshold = 0.649f;
+	int cleanRows = 0;
+	int malwareRows = 0;
 };
 
 [[nodiscard]] VectorStats ScanVectors(const QJsonArray &chunks) {

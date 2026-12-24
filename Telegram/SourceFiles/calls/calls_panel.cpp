@@ -178,6 +178,13 @@ Panel::Panel(not_null<Call*> call)
 	showAndActivate();
 }
 
+struct GlassBackground {
+	QSize size;
+	qint64 key = 0;
+	int blur = 0;
+	QImage image;
+};
+
 Panel::~Panel() = default;
 
 bool Panel::isVisible() const {
@@ -1750,18 +1757,15 @@ void Panel::paint(QRect clip) {
 				paintedBg = Maw::VideoBg::Paint(p, widget(), full, true);
 			}
 			if (!paintedBg) {
-				struct CallBgCache {
-					QSize size;
-					qint64 key = 0;
-					int blur = 0;
-					QImage image;
-				};
 				const auto bg = ::Window::Theme::Background();
 				const auto &prepared = bg ? bg->prepared() : QImage();
 				if (!prepared.isNull()
 					&& prepared.width() >= 64
 					&& prepared.height() >= 64) {
-					auto *cache = widget()->lifetime().make_state<CallBgCache>();
+					if (!_glassBackground) {
+						_glassBackground = std::make_unique<GlassBackground>();
+					}
+					const auto cache = _glassBackground.get();
 					const auto blurPx = std::max(Maw::Glass::BlurStrength(), 14);
 					const auto key = prepared.cacheKey();
 					if (cache->image.isNull()

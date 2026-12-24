@@ -4,6 +4,7 @@
 #include "extera/extera_config.h"
 #include "extera/maw_optimization.h"
 #include "extera/maw_presets_store.h"
+#include "extera/maw_ghost.h"
 #include "extera/maw_glass.h"
 #include "extera/maw_live_wallpapers.h"
 #include "extera/maw_video_bg.h"
@@ -365,6 +366,14 @@ constexpr auto kOpenCodeProvider = 12;
 	static const auto kActionBlock = QRegularExpression(
 		u"```mawaction\\s*([\\s\\S]*?)```"_q,
 		QRegularExpression::CaseInsensitiveOption);
+	// Downloads started below may finish after the controller is destroyed,
+	// even if the window itself is still there (account switch, logout).
+	const auto toast = [weak = base::make_weak(controller)](
+			const QString &text) {
+		if (const auto strong = weak.get()) {
+			strong->showToast(text);
+		}
+	};
 	auto results = QStringList();
 	auto it = kActionBlock.globalMatch(answer);
 	while (it.hasNext()) {
@@ -396,7 +405,7 @@ constexpr auto kOpenCodeProvider = 12;
 				controller->showToast(u"Скачиваю живые обои: "_q + wpName + u"..."_q);
 				Maw::LiveWallpapers::DownloadVideo(idx, [=](QString localPath) {
 					if (localPath.isEmpty()) {
-						controller->showToast(u"Не удалось скачать обои: "_q + wpName);
+						toast(u"Не удалось скачать обои: "_q + wpName);
 						return;
 					}
 					Config::Instance().setInt(u"maw_live_wallpaper"_q, idx);
@@ -405,7 +414,7 @@ constexpr auto kOpenCodeProvider = 12;
 					Config::Instance().saveNow();
 					Maw::VideoBg::Reload();
 					Maw::Glass::InvalidateCache();
-					controller->showToast(u"Живые обои установлены: "_q + wpName);
+					toast(u"Живые обои установлены: "_q + wpName);
 				});
 				results.push_back(u"Устанавливаю живые обои: "_q + wpName);
 			}
@@ -429,7 +438,7 @@ constexpr auto kOpenCodeProvider = 12;
 					Config::Instance().saveNow();
 					Maw::VideoBg::Reload();
 					Maw::Glass::InvalidateCache();
-					controller->showToast(u"Живые видеообои установлены!"_q);
+					toast(u"Живые видеообои установлены!"_q);
 				};
 				if (isDirectFile) {
 					controller->showToast(u"Скачиваю видеообои..."_q);
@@ -440,12 +449,12 @@ constexpr auto kOpenCodeProvider = 12;
 					QObject::connect(reply, &QNetworkReply::finished, [=] {
 						reply->deleteLater();
 						if (reply->error() != QNetworkReply::NoError) {
-							controller->showToast(u"Ошибка загрузки видео: "_q + reply->errorString());
+							toast(u"Ошибка загрузки видео: "_q + reply->errorString());
 							return;
 						}
 						const auto data = reply->read(32 * 1024 * 1024);
 						if (data.size() < 4096) {
-							controller->showToast(u"Скачанный файл слишком мал или не является видео"_q);
+							toast(u"Скачанный файл слишком мал или не является видео"_q);
 							return;
 						}
 						auto ext = u".mp4"_q;
@@ -463,13 +472,10 @@ constexpr auto kOpenCodeProvider = 12;
 					results.push_back(u"Скачиваю и устанавливаю видеообои по прямой ссылке"_q);
 				} else {
 					// YouTube / TikTok / Vimeo / any site via yt-dlp!
-					const auto winGuard = QPointer<QWidget>(controller->window().widget());
 					const auto runYtDlp = [=](const QString &ytBin) {
 						const auto prefix = u"yt_bg_"_q + QString::number(base::unixtime::now());
 						const auto outTpl = dir + u"/"_q + prefix + u".%(ext)s"_q;
-						if (winGuard) {
-							controller->showToast(u"Скачиваю видео с YouTube/сайта..."_q);
-						}
+						toast(u"Скачиваю видео с YouTube/сайта..."_q);
 						const auto proc = new QProcess(qApp);
 						proc->setProcessChannelMode(QProcess::SeparateChannels);
 						auto ffmpegBin = QStandardPaths::findExecutable(u"ffmpeg"_q);
@@ -500,9 +506,7 @@ constexpr auto kOpenCodeProvider = 12;
 							[=](QProcess::ProcessError) {
 								if (proc->state() == QProcess::NotRunning) {
 									proc->deleteLater();
-									if (winGuard) {
-										controller->showToast(u"Не удалось запустить yt-dlp"_q);
-									}
+									toast(u"Не удалось запустить yt-dlp"_q);
 								}
 							});
 						QObject::connect(
@@ -519,8 +523,8 @@ constexpr auto kOpenCodeProvider = 12;
 								}
 								if (status == QProcess::NormalExit && code == 0 && !found.isEmpty()) {
 									applyDownloadedPath(found);
-								} else if (winGuard) {
-									controller->showToast(u"Не удалось скачать видео с YouTube"_q);
+								} else {
+									toast(u"Не удалось скачать видео с YouTube"_q);
 								}
 							});
 						proc->start(ytBin, args);
@@ -556,7 +560,7 @@ constexpr auto kOpenCodeProvider = 12;
 									return;
 								}
 							}
-							controller->showToast(u"Не удалось загрузить yt-dlp"_q);
+							toast(u"Не удалось загрузить yt-dlp"_q);
 						});
 					}
 					results.push_back(u"Скачиваю видеообои с YouTube/сайта (720p фрагмент) и ставлю на фон"_q);
@@ -595,8 +599,7 @@ constexpr auto kOpenCodeProvider = 12;
 				for (const auto &row : list->indexed()->all()) {
 					if (const auto history = row->history()) {
 						if (history->unreadCount() > 0) {
-							Extera::AllowGhostRead(history->peer->id.value);
-							owner->histories().readInbox(history);
+							Maw::Ghost::ReadOnServer(history);
 							++count;
 						}
 						if (history->unreadMark()) {
@@ -614,8 +617,7 @@ constexpr auto kOpenCodeProvider = 12;
 			const auto peerQuery = obj.value(u"peer"_q).toString();
 			if (const auto peer = FindPeerByQuery(controller, peerQuery)) {
 				const auto history = controller->session().data().history(peer);
-				Extera::AllowGhostRead(peer->id.value);
-				controller->session().data().histories().readInbox(history);
+				Maw::Ghost::ReadOnServer(history);
 				if (history->unreadMark()) {
 					controller->session().data().histories().changeDialogUnreadMark(history, false);
 				}

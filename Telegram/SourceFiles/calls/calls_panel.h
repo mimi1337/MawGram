@@ -67,6 +67,7 @@ class Userpic;
 class SignalBars;
 class VideoBubble;
 class PanelBackground;
+struct GlassBackground;
 class RateCall;
 class EndCloseButton;
 struct DeviceSelection;
@@ -249,6 +250,7 @@ private:
 	rpl::event_stream<bool> _startOutgoingRequests;
 
 	std::unique_ptr<PanelBackground> _background;
+	std::unique_ptr<GlassBackground> _glassBackground;
 
 	rpl::lifetime _geometryLifetime;
 	rpl::lifetime _lifetime;

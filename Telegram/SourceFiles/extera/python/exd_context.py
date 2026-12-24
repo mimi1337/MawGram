@@ -305,7 +305,27 @@ class Display(JavaObject):
         self.getSize(point)
 
     def getMetrics(self, metrics):
+        if metrics is None:
+            return None
+        scale = float(android_views.density() or 1.0)
+        values = {
+            "widthPixels": int(android_views.displaySize.x),
+            "heightPixels": int(android_views.displaySize.y),
+            "density": scale,
+            "scaledDensity": scale,
+            "densityDpi": int(round(160 * scale)),
+            "xdpi": 160.0 * scale,
+            "ydpi": 160.0 * scale,
+        }
+        for key, value in values.items():
+            try:
+                setattr(metrics, key, value)
+            except Exception:
+                pass
         return None
+
+    def getRealMetrics(self, metrics):
+        return self.getMetrics(metrics)
 
     def getWidth(self):
         return int(android_views.displaySize.x)
@@ -330,18 +350,14 @@ class WindowManager(JavaObject):
     def getDefaultDisplay(self):
         return Display()
 
-    def addView(self, view, params=None):
-        handle = android_views._show_sheet(view, "sheet")
-        self._views[id(view)] = handle
+    def addView(self, view=None, params=None, *args):
+        return android_views.show_overlay(view, params)
 
-    def updateViewLayout(self, view, params=None):
-        android_views.ViewGroup.requestLayout(view) if hasattr(android_views.ViewGroup, "requestLayout") else None
+    def updateViewLayout(self, view=None, params=None, *args):
+        return android_views.update_overlay(view, params)
 
-    def removeView(self, view):
-        handle = self._views.pop(id(view), None)
-        dismiss = getattr(handle, "dismiss", None)
-        if callable(dismiss):
-            dismiss()
+    def removeView(self, view=None, *args):
+        return android_views.remove_overlay(view)
 
     removeViewImmediate = removeView
 
@@ -395,15 +411,18 @@ class Window(JavaObject):
 
     def setBackgroundDrawable(self, drawable):
         self._background = drawable
+        self._decor.setBackground(drawable)
 
     def setDimAmount(self, amount):
         self._attributes.dimAmount = float(amount)
 
     def setLayout(self, width, height):
         self._attributes.width, self._attributes.height = int(width), int(height)
+        self._decor.setLayoutParams(android_views.LayoutParams(int(width), int(height)))
 
     def setGravity(self, gravity):
         self._attributes.gravity = int(gravity)
+        self._decor.setGravity(gravity)
 
     def getContext(self):
         import _compat
@@ -545,7 +564,12 @@ class _Capabilities(JavaObject):
     _java_name = "android.net.NetworkCapabilities"
     TRANSPORT_WIFI = 1
     TRANSPORT_CELLULAR = 0
+    TRANSPORT_BLUETOOTH = 2
+    TRANSPORT_ETHERNET = 3
+    TRANSPORT_VPN = 4
     NET_CAPABILITY_INTERNET = 12
+    NET_CAPABILITY_NOT_METERED = 11
+    NET_CAPABILITY_VALIDATED = 16
 
     def hasTransport(self, transport):
         return int(transport) == 1

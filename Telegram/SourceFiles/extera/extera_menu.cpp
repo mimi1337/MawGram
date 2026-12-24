@@ -29,6 +29,8 @@
 #include <QtGui/QGuiApplication>
 #include "extera/extera_utils.h"
 #include "extera/extera_plugins_ui.h"
+#include "extera/maw_ghost.h"
+#include "extera/maw_spy.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_components.h"
@@ -291,6 +293,9 @@ void QuickRow::addButton(
 		const style::icon *icon,
 		const QString &label) {
 	action->setParent(this);
+	// The menu item widget is destroyed by Menu::removeAction(), but its
+	// QAction::changed handler has no context object and stays connected.
+	QObject::disconnect(action, &QAction::changed, nullptr, nullptr);
 	const auto button = Ui::CreateChild<Ui::AbstractButton>(this);
 	const auto index = int(_buttons.size());
 	button->setAccessibleName(label);
@@ -508,6 +513,16 @@ void AddMessageMenuActions(
 				box->addButton(tr::lng_close(), [=] { box->closeBox(); });
 			}));
 		}, &st::menuIconEdit);
+	}
+	Maw::Spy::AddMessageMenuActions(menu, item);
+	if (!item->out()
+		&& !item->history()->peer->isBroadcast()
+		&& Maw::Ghost::HidesRead(item->history()->peer)) {
+		menu->addAction(tr::lng_maw_ghost_read_here(tr::now), [=] {
+			if (const auto item = session->data().message(itemId)) {
+				Maw::Ghost::ReadOnServer(item);
+			}
+		}, &st::menuIconMarkRead);
 	}
 	Plugins::AddMessageMenuItems(menu, item);
 	if (Bool(u"menu_details"_q)) {

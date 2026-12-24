@@ -7,7 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_histories.h"
 
-#include "extera/extera_config.h"
+#include "extera/maw_ghost.h"
 
 #include "api/api_text_entities.h"
 #include "data/business/data_shortcut_messages.h"
@@ -753,8 +753,7 @@ void Histories::sendReadRequest(not_null<History*> history, State &state) {
 	const auto tillId = state.sentReadTill = base::take(state.willReadTill);
 	state.willReadWhen = 0;
 	state.sentReadDone = false;
-	if (Extera::GhostRead()
-		&& !Extera::ConsumeGhostRead(history->peer->id.value)) {
+	if (Maw::Ghost::HidesRead(history->peer)) {
 		state.sentReadDone = true;
 		state.sentReadTill = 0;
 		history->owner().exdRememberGhostRead(history->peer->id, tillId);

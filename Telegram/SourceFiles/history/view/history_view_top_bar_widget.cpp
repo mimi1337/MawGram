@@ -304,7 +304,10 @@ TopBarWidget::TopBarWidget(
 			return;
 		}
 		auto actions = std::vector<std::pair<QString, Fn<void()>>>();
-		Extera::Plugins::AddChatMenuItems([&](QString text, Fn<void()> callback) {
+		Extera::Plugins::AddChatMenuItems([&](
+				QString text,
+				Fn<void()> callback,
+				const style::icon*) {
 			actions.emplace_back(std::move(text), std::move(callback));
 		}, peer);
 		if (actions.empty()) {
@@ -827,7 +830,9 @@ void TopBarWidget::paintTopBar(Painter &p) {
 			paintStatus(p, statusleft, statustop, statuswidth, width());
 		}
 	} else if (namePeer) {
-		if (_titleNameVersion < namePeer->nameVersion()) {
+		const auto generation = Extera::Plugins::UiHookGeneration();
+		if (_titleNameVersion < namePeer->nameVersion() || _exdTitleGeneration != generation) {
+			_exdTitleGeneration = generation;
 			_titleNameVersion = namePeer->nameVersion();
 			auto titleText = TopBarNameText(namePeer, _activeChat);
 			if (Extera::Plugins::HasUiHook(u"chat_title"_q)) {
@@ -1315,11 +1320,21 @@ void TopBarWidget::updateSearchVisibility() {
 			&& _activeChat.key.sublist());
 	_search->setVisible(searchAllowedMode && !_chooseForReportReason);
 	auto pluginActions = 0;
+	auto pluginIcon = (const style::icon*)nullptr;
 	if (const auto peer = _activeChat.key.peer();
 		peer && Extera::Plugins::Started()) {
-		Extera::Plugins::AddChatMenuItems([&](QString, Fn<void()>) {
+		Extera::Plugins::AddChatMenuItems([&](
+				QString,
+				Fn<void()>,
+				const style::icon *icon) {
 			++pluginActions;
+			pluginIcon = icon;
 		}, peer);
+	}
+	if (pluginActions == 1 && pluginIcon) {
+		_exdPlugins->setIconOverride(pluginIcon, pluginIcon);
+	} else {
+		_exdPlugins->setIconOverride(nullptr, nullptr);
 	}
 	_exdPlugins->setVisible(searchAllowedMode
 		&& !_chooseForReportReason

@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "extera/extera_emoji.h"
 #include "extera/extera_plugins.h"
 #include "extera/maw_bass_sounds.h"
+#include "extera/maw_ghost.h"
 
 #include "api/api_authorizations.h"
 #include "api/api_attached_stickers.h"
@@ -1486,7 +1487,9 @@ void ApiWrap::markContentsRead(
 		QVector<MTPint>>();
 	markedIds.reserve(items.size());
 	for (const auto &item : items) {
-		if (!item->markContentsRead(true) || !item->isRegular()) {
+		if (!item->markContentsRead(true)
+			|| !item->isRegular()
+			|| Maw::Ghost::HidesRead(item->history()->peer)) {
 			continue;
 		}
 		if (const auto channel = item->history()->peer->asChannel()) {
@@ -1494,9 +1497,6 @@ void ApiWrap::markContentsRead(
 		} else {
 			markedIds.push_back(MTP_int(item->id));
 		}
-	}
-	if (Extera::GhostRead()) {
-		return;
 	}
 	if (!markedIds.isEmpty()) {
 		request(MTPmessages_ReadMessageContents(
@@ -1516,7 +1516,7 @@ void ApiWrap::markContentsRead(
 void ApiWrap::markContentsRead(not_null<HistoryItem*> item) {
 	if (!item->markContentsRead(true) || !item->isRegular()) {
 		return;
-	} else if (Extera::GhostRead()) {
+	} else if (Maw::Ghost::HidesRead(item->history()->peer)) {
 		return;
 	}
 	const auto ids = MTP_vector<MTPint>(1, MTP_int(item->id));
@@ -3986,6 +3986,10 @@ FullMsgId ApiWrap::forwardMessages(
 		return {};
 	}
 
+	if (!ranges::any_of(draft.items, &HistoryItem::isEphemeral)) {
+		Maw::Ghost::ApplyScheduling(action.history, action.options);
+	}
+
 	struct SharedCallback {
 		int requestsLeft = 0;
 		FnMut<void()> callback;
@@ -4329,7 +4333,11 @@ void ApiWrap::sendVoiceMessage(
 		bool video,
 		const SendAction &action) {
 	const auto caption = TextWithTags();
-	const auto to = FileLoadTaskOptions(action);
+	auto to = FileLoadTaskOptions(action);
+	if (!_session->ephemeralMessages().isEphemeralBotReply(
+			action.replyTo.messageId)) {
+		Maw::Ghost::ApplyScheduling(action.history, to.options);
+	}
 	_fileLoader->addTask(
 		std::make_unique<FileLoadTask>(FileLoadTask::VoiceArgs{
 			.session = &session(),
@@ -4427,7 +4435,17 @@ void ApiWrap::sendFiles(
 		&& ranges::any_of(list.files, &Ui::PreparedFile::ttlSeconds)) {
 		album = nullptr;
 	}
-	const auto to = FileLoadTaskOptions(action);
+	auto to = FileLoadTaskOptions(action);
+	const auto keepsItsTime = [&](const Ui::PreparedFile &file) {
+		return file.ttlSeconds
+			|| ephemeral.hasEphemeralCommand(
+				action.history->peer,
+				file.caption.text);
+	};
+	if (!ephemeral.isEphemeralBotReply(action.replyTo.messageId)
+		&& !ranges::any_of(list.files, keepsItsTime)) {
+		Maw::Ghost::ApplyScheduling(action.history, to.options);
+	}
 	const auto animationAsGif = !Data::RestrictionError(
 		action.history->peer,
 		ChatRestriction::SendGifs);
@@ -4851,6 +4869,9 @@ void ApiWrap::sendMessage(
 	const auto peer = history->peer;
 	const auto &textWithTags = message.textWithTags;
 
+	if (!_session->ephemeralMessages().wouldSend(message)) {
+		Maw::Ghost::ApplyScheduling(history, message.action.options);
+	}
 	auto action = message.action;
 	action.generateLocal = true;
 	sendAction(action);
@@ -5447,6 +5468,7 @@ void ApiWrap::sendMediaWithRandomId(
 	}
 
 	const auto history = item->history();
+	Maw::Ghost::RefreshScheduling(history, options);
 	const auto replyTo = item->replyTo();
 	const auto peer = history->peer;
 
@@ -5719,6 +5741,7 @@ void ApiWrap::sendAlbumIfReady(not_null<SendingAlbum*> album) {
 		return;
 	}
 	const auto history = sample->history();
+	Maw::Ghost::RefreshScheduling(history, album->options);
 	const auto sendAs = album->options.sendAs;
 	const auto starsPaid = std::min(
 		history->peer->starsPerMessageChecked() * int(medias.size()),

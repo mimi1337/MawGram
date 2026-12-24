@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_replies_list.h"
 
 #include "extera/extera_config.h"
+#include "extera/maw_ghost.h"
 
 #include "history/history.h"
 #include "history/history_item.h"
@@ -993,8 +994,7 @@ void RepliesList::sendReadTillRequest() {
 	}
 	const auto api = &_history->session().api();
 	api->request(base::take(_readRequestId)).cancel();
-	if (Extera::GhostRead()
-		&& !Extera::ConsumeGhostRead(_history->peer->id.value)) {
+	if (Maw::Ghost::HidesRead(_history->peer)) {
 		return;
 	}
 

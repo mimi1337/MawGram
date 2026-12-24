@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "core/click_handler_types.h"
+#include "extera/maw_links.h"
 
 #include "base/unixtime.h"
 #include "lang/lang_keys.h"
@@ -451,11 +452,11 @@ QString HiddenUrlClickHandler::copyToClipboardText() const {
 	const auto originalExternal = UrlClickHandler::ExternalUrlFromInternalUrl(
 		original);
 	if (!originalExternal.isEmpty()) {
-		return originalExternal;
+		return Maw::Links::Clean(originalExternal);
 	}
 	const auto value = url();
 	const auto external = UrlClickHandler::ExternalUrlFromInternalUrl(value);
-	return external.isEmpty() ? value : external;
+	return Maw::Links::Clean(external.isEmpty() ? value : external);
 }
 
 QString HiddenUrlClickHandler::copyToClipboardContextItemText() const {

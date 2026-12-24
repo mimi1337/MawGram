@@ -13,9 +13,13 @@ bool FillBox(not_null<Ui::GenericBox*> box, int64 id, const QJsonObject &rootJso
 void Update(const QString &payload);
 void DismissSheet(int64 id);
 void TrimMemory(bool aggressive);
+void ShowOverlay(const QString &payload);
+void UpdateOverlay(const QString &payload);
+void RemoveOverlay(int64 id);
 void RenderCanvas(int64 id, int width, int height, const QString &ops);
 double MeasureText(const QString &text, int sizePx, bool bold);
 QString UiMetrics();
+QString ViewGeometry(int64 id);
 int64 ThemeColor(const QString &name);
 
 } // namespace Extera::Views

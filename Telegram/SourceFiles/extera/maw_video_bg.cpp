@@ -1660,6 +1660,9 @@ public:
 			return;
 		}
 
+		// The download may outlive the controller (account switch, logout).
+		const auto weak = base::make_weak(controller);
+
 		cancelDownload();
 		const auto gen = ++_dlGen;
 		const auto ytId = ExtractYouTubeVideoId(urlStr);
@@ -1750,14 +1753,14 @@ public:
 			}
 			if (targetPeerId != 0) {
 				setPeerWallpaper(targetPeerId, id);
-				if (controller) {
-					controller->showToast(
+				if (const auto strong = weak.get()) {
+					strong->showToast(
 						u"Обои установлены для «"_q + targetPeerName + u"»"_q);
 				}
 			} else {
 				setGlobalWallpaper(id);
-				if (controller) {
-					controller->showToast(u"Обои установлены: "_q + finalTitle);
+				if (const auto strong = weak.get()) {
+					strong->showToast(u"Обои установлены: "_q + finalTitle);
 				}
 			}
 		};
@@ -1776,8 +1779,8 @@ public:
 			};
 			_dlChanges.fire_copy(_dlStatus);
 			_libraryChanges.fire({});
-			if (controller) {
-				controller->showToast(msg);
+			if (const auto strong = weak.get()) {
+				strong->showToast(msg);
 			}
 		};
 
@@ -3124,6 +3127,7 @@ void OpenLocalFilePicker(
 		Window::SessionController *controller,
 		QWidget *parent,
 		PeerData *targetPeer = nullptr) {
+	const auto weak = base::make_weak(controller);
 	const auto file = QFileDialog::getOpenFileName(
 		parent,
 		targetPeer
@@ -3132,6 +3136,9 @@ void OpenLocalFilePicker(
 		QString(),
 		u"Фото и видео (*.jpg *.jpeg *.png *.webp *.bmp *.mp4 *.webm *.mov *.mkv *.gif *.avi);;Изображения (*.jpg *.jpeg *.png *.webp *.bmp);;Видео и GIF (*.mp4 *.webm *.mov *.mkv *.gif *.avi);;Все файлы (*.*)"_q);
 	if (file.isEmpty()) {
+		return;
+	} else if (controller && !weak) {
+		// The session was closed while the native file dialog was open.
 		return;
 	}
 	const auto id = WallpaperEngine::Instance().addLocalFile(file);
@@ -4548,6 +4555,7 @@ void ShowSettingsBox(not_null<Window::SessionController*> controller) {
 							cs->loadingIdx = idx;
 							catalog->update();
 							const auto guard = QPointer<Ui::RpWidget>(catalog);
+							const auto weak = base::make_weak(controller);
 							const auto name = Maw::LiveWallpapers::Name(idx);
 							Maw::LiveWallpapers::DownloadVideo(idx, [=](QString mp4Path) {
 								if (guard) {
@@ -4562,10 +4570,12 @@ void ShowSettingsBox(not_null<Window::SessionController*> controller) {
 										false);
 									if (!id.isEmpty()) {
 										WallpaperEngine::Instance().setGlobalWallpaper(id);
-										controller->showToast(u"Обои установлены: "_q + name);
+										if (const auto strong = weak.get()) {
+											strong->showToast(u"Обои установлены: "_q + name);
+										}
 									}
-								} else {
-									controller->showToast(u"Не удалось скачать обои"_q);
+								} else if (const auto strong = weak.get()) {
+									strong->showToast(u"Не удалось скачать обои"_q);
 								}
 							});
 							return base::EventFilterResult::Cancel;

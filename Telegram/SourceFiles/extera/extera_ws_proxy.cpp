@@ -150,11 +150,12 @@ void ProbeReady(QProcess *process, int port, quint64 gen) {
 		|| state.probing) {
 		return;
 	}
-	if (++state.readyAttempts > 240) {
+	if (++state.readyAttempts == 240) {
+		// Slow disks and antiviruses may delay the start a lot.
+		LOG(("WsProxy: no answer on port %1 yet, checking rarely").arg(port));
 		if (state.readyTimer) {
-			state.readyTimer->cancel();
+			state.readyTimer->callEach(crl::time(1000));
 		}
-		return;
 	}
 	state.probing = true;
 	const auto sock = new QTcpSocket(process);
@@ -205,6 +206,14 @@ void ScheduleRestart() {
 		state.restartTimer = std::make_unique<base::Timer>([] { Launch(); });
 	}
 	state.restartTimer->callOnce(kRestartDelay);
+}
+
+void SwitchToFallbackInterpreter() {
+	auto &state = Instance();
+	if (!state.useFallbackInterpreter && !FallbackInterpreter().isEmpty()) {
+		state.useFallbackInterpreter = true;
+		LOG(("WsProxy: switching to fallback Python interpreter"));
+	}
 }
 
 void Launch() {
@@ -329,11 +338,8 @@ void Launch() {
 				state.process = nullptr;
 				process->deleteLater();
 				DisableOurProxyIfActive();
-				if (exitCode != 0
-					&& !state.useFallbackInterpreter
-					&& !FallbackInterpreter().isEmpty()) {
-					state.useFallbackInterpreter = true;
-					LOG(("WsProxy: switching to fallback Python interpreter"));
+				if (exitCode != 0) {
+					SwitchToFallbackInterpreter();
 				}
 				ScheduleRestart();
 			}
@@ -345,6 +351,8 @@ void Launch() {
 			if (error != QProcess::FailedToStart) {
 				return;
 			}
+			LOG(("WsProxy: could not start %1: %2"
+				).arg(process->program(), process->errorString()));
 			auto &state = Instance();
 			if (state.process == process) {
 				++state.generation;
@@ -355,6 +363,10 @@ void Launch() {
 				state.process = nullptr;
 				process->deleteLater();
 				DisableOurProxyIfActive();
+
+				// No finished() signal follows this error.
+				SwitchToFallbackInterpreter();
+				ScheduleRestart();
 			}
 		});
 	process->start();

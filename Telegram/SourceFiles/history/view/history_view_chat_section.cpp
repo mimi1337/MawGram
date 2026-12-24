@@ -792,7 +792,9 @@ ChatWidget::ChatWidget(
 					cancelledSuggest = cancelSuggestPost();
 				}
 			}
-			if (action.options.scheduled) {
+			if (action.options.mawGhostScheduled) {
+				// It appears in the chat in a few seconds.
+			} else if (action.options.scheduled) {
 				if (_topic) {
 					crl::on_main(this, [=, t = _topic] {
 						controller->showSection(
@@ -2070,6 +2072,15 @@ void ChatWidget::setupSwipeReplyAndBack() {
 void ChatWidget::chooseAttach(
 		std::optional<bool> overrideSendImagesAsPhotos) {
 	_choosingAttach = false;
+	if (Extera::Plugins::InterceptClientEvent(
+			u"attach_menu"_q,
+			nullptr,
+			QJsonObject{
+				{ u"dialog_id"_q, double(
+					Extera::Plugins::DialogId(_history->peer)) },
+			})) {
+		return;
+	}
 	if (monoforumReplyRequired()) {
 		return;
 	}

@@ -3,6 +3,7 @@
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_file_origin.h"
+#include "extera/extera_config.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "media/audio/media_audio.h"
@@ -193,6 +194,14 @@ protected:
 
 private:
 	void loadTrack();
+	void refreshPluginDisplay(bool trackChanged);
+	void applyPluginDisplay(const QJsonObject &data);
+	void notifyPluginLayout();
+	bool pluginTouch(QMouseEvent *event, int action);
+	bool _pluginConsumesGesture = false;
+	bool _pluginLayoutPending = false;
+	bool _pluginCoverVisible = true;
+	int _pluginCoverRadius = -1;
 	base::unique_qptr<Ui::PopupMenu> _pluginMenu;
 	void checkCover();
 	void applyCover(QImage image);
@@ -233,6 +242,13 @@ private:
 	std::shared_ptr<Data::DocumentMedia> _media;
 	QString _title;
 	QString _performer;
+	QString _displayTitle;
+	QString _displayPerformer;
+	QColor _displayTitleColor;
+	QColor _displayPerformerColor;
+	crl::time _lastPluginTick = -1;
+	bool _watchPluginProgress = false;
+	bool _updatingPlugin = false;
 	QImage _cover;
 	QImage _backdrop;
 	QColor _top;
@@ -287,9 +303,15 @@ View::View(
 	) | rpl::filter([](const Media::Player::TrackState &state) {
 		return state.id.type() == Type::Song;
 	}) | rpl::on_next([=](const Media::Player::TrackState &state) {
+		const auto guard = QPointer<View>(this);
 		_state = state;
 		if (state.id.audio() != _document) {
 			loadTrack();
+		} else if (_watchPluginProgress && position() / 250 != _lastPluginTick) {
+			refreshPluginDisplay(false);
+		}
+		if (!guard) {
+			return;
 		}
 		updateCurrentLine();
 		update();
@@ -319,6 +341,13 @@ View::~View() {
 }
 
 int View::resizeGetHeight(int newWidth) {
+	if (!_pluginLayoutPending) {
+		_pluginLayoutPending = true;
+		crl::on_main(this, [=] {
+			_pluginLayoutPending = false;
+			notifyPluginLayout();
+		});
+	}
 	_linesWidth = 0;
 	return _height;
 }
@@ -337,6 +366,93 @@ crl::time View::position() const {
 	return (_state.frequency > 0)
 		? (_state.position * 1000 / _state.frequency)
 		: 0;
+}
+
+void View::refreshPluginDisplay(bool trackChanged) {
+	if (_updatingPlugin) {
+		return;
+	}
+	_updatingPlugin = true;
+	_lastPluginTick = position() / 250;
+	const auto guard = QPointer<View>(this);
+	const auto context = _context;
+	const auto data = Extera::Plugins::PlayerDisplay(
+		_title,
+		_performer,
+		position(),
+		length(),
+		trackChanged);
+	if (!guard) {
+		return;
+	}
+	_updatingPlugin = false;
+	if (context != _context) {
+		refreshPluginDisplay(true);
+		return;
+	}
+	applyPluginDisplay(data);
+}
+
+void View::applyPluginDisplay(const QJsonObject &data) {
+	_pluginCoverVisible = data.value(u"coverVisible"_q).toBool(true);
+	_pluginCoverRadius = data.value(u"coverRadius"_q).toInt(-1);
+	_watchPluginProgress = data.value(u"watch"_q).toBool();
+	_displayTitle = data.value(u"title"_q).toString(_title);
+	_displayPerformer = data.value(u"performer"_q).toString(_performer);
+	const auto color = [&](const QString &key) {
+		const auto value = data.value(key);
+		return value.isDouble()
+			? QColor::fromRgba(QRgb(value.toInteger()))
+			: QColor();
+	};
+	_displayTitleColor = color(u"title_color"_q);
+	_displayPerformerColor = color(u"performer_color"_q);
+}
+
+void View::notifyPluginLayout() {
+	const auto guard = QPointer<View>(this);
+	const auto cover = coverRect();
+	const auto slider = sliderRect();
+	const auto md3 = style::Md3Enabled();
+	const auto rects = QJsonObject{
+		{ u"cover"_q, QJsonArray{ cover.x(), cover.y(), cover.width(), cover.height() } },
+		{ u"title"_q, QJsonArray{ cover.x(), S(md3 ? 326 : 328), cover.width(), _titleFont->height } },
+		{ u"author"_q, QJsonArray{ cover.x(), S(md3 ? 352 : 356), cover.width(), _subtitleFont->height } },
+		{ u"seek"_q, QJsonArray{ slider.x(), slider.y(), slider.width(), slider.height() } },
+		{ u"lyrics"_q, QJsonArray{ lyricsCardRect().x(), lyricsCardRect().y(),
+			lyricsCardRect().width(), lyricsCardRect().height() } },
+	};
+	const auto result = Extera::Plugins::UpdatePlayerLayout(QJsonObject{
+		{ u"width"_q, width() },
+		{ u"height"_q, _height },
+		{ u"rects"_q, rects },
+		{ u"radius"_q, S(md3 ? 20 : 16) },
+	});
+	if (guard && !result.isEmpty()) {
+		applyPluginDisplay(result);
+		update();
+	}
+}
+
+bool View::pluginTouch(QMouseEvent *event, int action) {
+	const auto guard = QPointer<View>(this);
+	const auto consumed = Extera::Plugins::PlayerTouch(QJsonObject{
+		{ u"event"_q, action },
+		{ u"x"_q, event->position().x() },
+		{ u"y"_q, event->position().y() },
+		{ u"globalX"_q, event->globalPosition().x() },
+		{ u"globalY"_q, event->globalPosition().y() },
+	});
+	if (!guard) {
+		return true;
+	}
+	const auto blocked = consumed || (action != 0 && _pluginConsumesGesture);
+	_pluginConsumesGesture = blocked && action != 1 && action != 3;
+	if (blocked && _seeking) {
+		_seeking = false;
+		Media::Player::instance()->cancelSeeking(Type::Song);
+	}
+	return blocked;
 }
 
 void View::loadTrack() {
@@ -373,6 +489,12 @@ void View::loadTrack() {
 	if (document) {
 		_media = document->createMediaView();
 		_media->thumbnailWanted(Data::FileOriginMessage(_context));
+	}
+	const auto guard = QPointer<View>(this);
+	const auto previousContext = _context;
+	refreshPluginDisplay(true);
+	if (!guard || previousContext != _context) {
+		return;
 	}
 	applyCover(QImage());
 	checkCover();
@@ -806,6 +928,9 @@ void View::seekTo(float64 progress) {
 }
 
 void View::mouseMoveEvent(QMouseEvent *e) {
+	if ((e->buttons() & Qt::LeftButton) && pluginTouch(e, 2)) {
+		return;
+	}
 	if (_seeking) {
 		const auto rect = sliderRect();
 		_seekValue = std::clamp(
@@ -834,18 +959,20 @@ void View::leaveEventHook(QEvent *e) {
 }
 
 void View::mousePressEvent(QMouseEvent *e) {
-	if (e->button() != Qt::LeftButton) {
+	if (e->button() != Qt::LeftButton || pluginTouch(e, 0)) {
 		return;
 	}
 	if (buttonAt(e->pos()) == Button::Slider && length() > 0) {
 		_seeking = true;
+		const auto rect = sliderRect();
+		_seekValue = std::clamp(float64(e->pos().x() - rect.x()) / rect.width(), 0., 1.);
+		update();
 		Media::Player::instance()->startSeeking(Type::Song);
-		mouseMoveEvent(e);
 	}
 }
 
 void View::mouseReleaseEvent(QMouseEvent *e) {
-	if (e->button() != Qt::LeftButton) {
+	if (e->button() != Qt::LeftButton || pluginTouch(e, 1)) {
 		return;
 	}
 	if (_seeking) {
@@ -880,18 +1007,29 @@ void View::mouseReleaseEvent(QMouseEvent *e) {
 		Core::App().saveSettingsDelayed();
 		update();
 	} break;
-	case Button::ShowMessage:
-		if (const auto item = _controller->session().data().message(
-				_context)) {
-			_controller->showMessage(item);
-			for (auto w = parentWidget(); w; w = w->parentWidget()) {
-				if (const auto box = dynamic_cast<Ui::BoxContent*>(w)) {
-					box->closeBox();
-					break;
-				}
+	case Button::ShowMessage: {
+		const auto id = _context;
+		const auto weak = base::make_weak(_controller.get());
+		if (!_controller->session().data().message(id)) {
+			break;
+		}
+		for (auto w = parentWidget(); w; w = w->parentWidget()) {
+			if (const auto box = dynamic_cast<Ui::BoxContent*>(w)) {
+				box->closeBox();
+				break;
 			}
 		}
-		break;
+		crl::on_main([=] {
+			const auto controller = weak.get();
+			if (!controller) {
+				return;
+			}
+			if (const auto item = controller->session().data().message(id)) {
+				controller->showMessage(item);
+			}
+		});
+		return;
+	}
 	case Button::CopyLyrics:
 		if (!_lines.empty()) {
 			auto text = QStringList();
@@ -958,10 +1096,14 @@ void View::paintEvent(QPaintEvent *e) {
 
 	const auto cover = coverRect();
 	auto path = QPainterPath();
-	path.addRoundedRect(
-		cover,
-		colors.md3 ? S(20) : S(16),
-		colors.md3 ? S(20) : S(16));
+	const auto coverRadius = _pluginCoverRadius < 0
+		? (colors.md3 ? S(20) : S(16))
+		: std::min(_pluginCoverRadius, cover.width() / 2);
+	path.addRoundedRect(cover, coverRadius, coverRadius);
+	p.save();
+	if (!_pluginCoverVisible) {
+		p.setOpacity(0.);
+	}
 	if (!_cover.isNull()) {
 		p.save();
 		p.setClipPath(path);
@@ -983,6 +1125,7 @@ void View::paintEvent(QPaintEvent *e) {
 		p.drawText(cover, Qt::AlignCenter, QString(QChar(0x266B)));
 	}
 
+	p.restore();
 	paintControls(p);
 	paintLyrics(p);
 }
@@ -991,17 +1134,23 @@ void View::paintControlsMd3(QPainter &p) {
 	const auto colors = ExdPalette();
 	const auto cover = coverRect();
 	p.setPen(colors.fg);
+	if (_displayTitleColor.isValid()) {
+		p.setPen(_displayTitleColor);
+	}
 	p.setFont(_titleFont->f);
 	p.drawText(
 		QRect(cover.x(), S(326), cover.width(), _titleFont->height),
 		Qt::AlignLeft | Qt::AlignVCenter,
-		_titleFont->elided(_title, cover.width()));
+		_titleFont->elided(_displayTitle, cover.width()));
 	p.setPen(colors.sub);
+	if (_displayPerformerColor.isValid()) {
+		p.setPen(_displayPerformerColor);
+	}
 	p.setFont(_subtitleFont->f);
 	p.drawText(
 		QRect(cover.x(), S(352), cover.width(), _subtitleFont->height),
 		Qt::AlignLeft | Qt::AlignVCenter,
-		_subtitleFont->elided(_performer, cover.width()));
+		_subtitleFont->elided(_displayPerformer, cover.width()));
 
 	const auto slider = sliderRect();
 	const auto total = length();
@@ -1163,17 +1312,23 @@ void View::paintControls(QPainter &p) {
 	}
 	const auto cover = coverRect();
 	p.setPen(Qt::white);
+	if (_displayTitleColor.isValid()) {
+		p.setPen(_displayTitleColor);
+	}
 	p.setFont(_titleFont->f);
 	p.drawText(
 		QRect(cover.x(), S(328), cover.width(), _titleFont->height),
 		Qt::AlignLeft | Qt::AlignVCenter,
-		_titleFont->elided(_title, cover.width()));
+		_titleFont->elided(_displayTitle, cover.width()));
 	p.setPen(QColor(255, 255, 255, 170));
+	if (_displayPerformerColor.isValid()) {
+		p.setPen(_displayPerformerColor);
+	}
 	p.setFont(_subtitleFont->f);
 	p.drawText(
 		QRect(cover.x(), S(356), cover.width(), _subtitleFont->height),
 		Qt::AlignLeft | Qt::AlignVCenter,
-		_subtitleFont->elided(_performer, cover.width()));
+		_subtitleFont->elided(_displayPerformer, cover.width()));
 
 	const auto slider = sliderRect();
 	const auto total = length();

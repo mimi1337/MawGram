@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "settings/sections/settings_active_sessions.h"
+#include "extera/extera_plugins.h"
 
 #include "settings/settings_common_session.h"
 
@@ -1243,6 +1244,11 @@ void Sessions::showFinished() {
 }
 
 void Sessions::setupContent() {
+	[[maybe_unused]] const auto screenHook
+		= Extera::Plugins::InterceptClientEvent(
+			u"screen_open"_q,
+			nullptr,
+			QJsonObject{ { u"screen"_q, u"sessions"_q } });
 	const auto container = Ui::CreateChild<Ui::VerticalLayout>(this);
 
 	const SectionBuildMethod buildMethod = [](

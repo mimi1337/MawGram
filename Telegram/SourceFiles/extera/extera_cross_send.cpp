@@ -110,8 +110,11 @@ void ChooseAndSend(
 	const auto controller = window ? window->sessionController() : nullptr;
 	if (!controller || (&controller->session().account() != to)) {
 		if (attempt < kWaitControllerAttempts) {
+			const auto weak = base::make_weak(to);
 			base::call_delayed(kWaitControllerDelay, [=] {
-				ChooseAndSend(state, to, attempt + 1);
+				if (const auto strong = weak.get()) {
+					ChooseAndSend(state, strong, attempt + 1);
+				}
 			});
 		}
 		return;
@@ -131,7 +134,7 @@ void Proceed(std::shared_ptr<State> state, not_null<Main::Account*> to) {
 	}
 	state->finished = true;
 	state->lifetime.destroy();
-	crl::on_main([=] {
+	crl::on_main(to, [=] {
 		if (to->sessionExists()) {
 			Core::App().domain().activate(to);
 			ChooseAndSend(state, to, 0);
@@ -181,8 +184,11 @@ void RelayChoose(
 	const auto controller = window ? window->sessionController() : nullptr;
 	if (!controller || (&controller->session().account() != to)) {
 		if (attempt < kWaitControllerAttempts) {
+			const auto weak = base::make_weak(to);
 			base::call_delayed(kWaitControllerDelay, [=] {
-				RelayChoose(state, to, attempt + 1);
+				if (const auto strong = weak.get()) {
+					RelayChoose(state, strong, attempt + 1);
+				}
 			});
 		}
 		return;
@@ -243,12 +249,13 @@ void RelayTo(
 	}) | rpl::on_next([=](not_null<HistoryItem*> item) {
 		state->received.push_back(item->fullId());
 		if (int(state->received.size()) >= state->expected) {
-			crl::on_main([=] { RelayFinish(state, to); });
+			crl::on_main(to, [=] { RelayFinish(state, to); });
 		}
 	}, state->lifetime);
-	base::call_delayed(crl::time(15000), [=] {
+	// The account may be logged out and destroyed while we wait.
+	base::call_delayed(crl::time(15000), crl::guard(to, [=] {
 		RelayFinish(state, to);
-	});
+	}));
 	from->api().forwardMessages(
 		Data::ResolvedForwardDraft{ .items = std::move(items) },
 		Api::SendAction(from->data().history(target)));
@@ -258,6 +265,20 @@ void CopyFromAccount(
 	not_null<Main::Session*> from,
 	MessageIdsList ids,
 	not_null<Main::Account*> to);
+
+[[nodiscard]] HistoryItemsList CollectForwardable(
+		not_null<Main::Session*> from,
+		const MessageIdsList &ids) {
+	auto result = HistoryItemsList();
+	result.reserve(ids.size());
+	for (const auto &id : ids) {
+		const auto item = from->data().message(id);
+		if (item && item->allowsForward()) {
+			result.push_back(item);
+		}
+	}
+	return result;
+}
 
 } // namespace
 
@@ -291,10 +312,19 @@ void AddSendFromAccountActions(
 			tr::lng_exd_send_from(tr::now, lt_name, name),
 			[=] {
 				closeBox();
-				const auto source = &from->account();
+				const auto source = base::make_weak(&from->account());
+				const auto target = base::make_weak(account);
 				base::call_delayed(crl::time(50), [=] {
-					if (account->sessionExists() && source->sessionExists()) {
-						SendFromAccount(&source->session(), ids, account);
+					const auto strongSource = source.get();
+					const auto strongTarget = target.get();
+					if (strongSource
+						&& strongTarget
+						&& strongSource->sessionExists()
+						&& strongTarget->sessionExists()) {
+						SendFromAccount(
+							&strongSource->session(),
+							ids,
+							strongTarget);
 					}
 				});
 			},
@@ -306,13 +336,7 @@ void SendFromAccount(
 		not_null<Main::Session*> from,
 		MessageIdsList ids,
 		not_null<Main::Account*> to) {
-	auto items = HistoryItemsList();
-	for (const auto &id : ids) {
-		const auto item = from->data().message(id);
-		if (item && item->allowsForward()) {
-			items.push_back(item);
-		}
-	}
+	auto items = CollectForwardable(from, ids);
 	if (items.size() != ids.size() || !to->sessionExists()) {
 		CopyFromAccount(from, ids, to);
 		return;
@@ -325,19 +349,30 @@ void SendFromAccount(
 		return;
 	}
 	const auto owner = &from->data();
+	const auto weak = base::make_weak(to);
 	const auto done = [=](const MTPcontacts_ResolvedPeer &result) {
 		result.match([&](const MTPDcontacts_resolvedPeer &data) {
 			owner->processUsers(data.vusers());
 			owner->processChats(data.vchats());
 		});
+		const auto strong = weak.get();
+		if (!strong || !strong->sessionExists()) {
+			return;
+		}
+		// Some of the messages could be deleted while we were waiting.
+		auto items = CollectForwardable(from, ids);
 		const auto user = owner->userLoaded(peerToUser(targetId));
-		if (user && user->accessHash()) {
-			RelayTo(from, items, user, to);
+		if (user && user->accessHash() && items.size() == ids.size()) {
+			RelayTo(from, std::move(items), user, strong);
 		} else {
-			CopyFromAccount(from, ids, to);
+			CopyFromAccount(from, ids, strong);
 		}
 	};
-	const auto fail = [=] { CopyFromAccount(from, ids, to); };
+	const auto fail = [=] {
+		if (const auto strong = weak.get()) {
+			CopyFromAccount(from, ids, strong);
+		}
+	};
 	const auto username = targetSelf->username();
 	if (!username.isEmpty()) {
 		from->api().request(MTPcontacts_ResolveUsername(
@@ -407,10 +442,11 @@ void CopyFromAccount(
 		Proceed(state, to);
 		return;
 	}
+	const auto weak = base::make_weak(to);
 	from->downloaderTaskFinished(
 	) | rpl::on_next([=] {
 		if (CheckReady(state)) {
-			crl::on_main([=] {
+			crl::on_main(weak, [=] {
 				Proceed(state, to);
 			});
 		}

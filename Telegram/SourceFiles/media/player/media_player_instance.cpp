@@ -564,6 +564,27 @@ auto Instance::playlistOtherKey(not_null<const Data*> data) const
 			: 1));
 }
 
+std::vector<FullMsgId> Instance::loadedPlaylist(
+		AudioMsgId::Type type) const {
+	auto result = std::vector<FullMsgId>();
+	const auto data = getData(type);
+	if (!data) {
+		return result;
+	}
+	if (data->playlistSlice) {
+		const auto size = int(data->playlistSlice->size());
+		result.reserve(size + 1);
+		for (auto index = 0; index != size; ++index) {
+			result.push_back((*data->playlistSlice)[index]);
+		}
+	}
+	if (data->current.audio()
+		&& !ranges::contains(result, data->current.contextId())) {
+		result.push_back(data->current.contextId());
+	}
+	return result;
+}
+
 HistoryItem *Instance::itemByIndex(not_null<Data*> data, int index) {
 	if (!data->playlistSlice
 		|| index < 0
@@ -650,6 +671,30 @@ bool Instance::moveInPlaylist(
 	};
 	const auto repeatAll = (repeat(data) == RepeatMode::All);
 
+	if (data->type == AudioMsgId::Type::Song
+		&& data->history
+		&& Extera::Plugins::HasUiHook(u"player_order"_q)) {
+		const auto current = data->current.contextId();
+		const auto selected = Extera::Plugins::PlaylistNeighbor(
+			data->history->owner().message(current),
+			delta,
+			order(data) == OrderMode::Shuffle,
+			repeatAll);
+		if (!data->history || current != data->current.contextId()) {
+			return false;
+		}
+		if (selected) {
+			if (*selected <= 0) {
+				return false;
+			}
+			const auto item = data->history->owner().message(
+				current.peer,
+				MsgId(*selected));
+			const auto media = item ? item->media() : nullptr;
+			const auto document = media ? media->document() : nullptr;
+			return document && document->isAudioFile() && jumpByItem(item);
+		}
+	}
 	if (order(data) == OrderMode::Shuffle) {
 		const auto raw = data->shuffleData.get();
 		if (!raw || !raw->history) {
@@ -1005,6 +1050,14 @@ void Instance::pause(AudioMsgId::Type type) {
 
 void Instance::stop(AudioMsgId::Type type, bool asFinished) {
 	if (const auto data = getData(type)) {
+		if (Extera::Plugins::HasUiHook(u"player_progress"_q)) {
+			if (const auto document = data->current.audio()) {
+				Extera::Plugins::NotifyPlayback(
+					type == AudioMsgId::Type::Voice,
+					document->session().data().message(data->current.contextId()),
+					document->id, 0, document->duration(), false, true);
+			}
+		}
 		if (data->streamed) {
 			clearStreamed(data);
 		}
@@ -1344,6 +1397,18 @@ void Instance::updateSeeking(AudioMsgId::Type type, float64 progress) {
 }
 
 void Instance::finishSeeking(AudioMsgId::Type type, float64 progress) {
+	if (Extera::Plugins::HasUiHook(u"player_seek"_q)) {
+		const auto before = current(type);
+		if (const auto document = before.audio()) {
+			const auto adjusted = Extera::Plugins::FilterPlayerSeek(
+				document->session().data().message(before.contextId()), progress);
+			if (!adjusted || current(type) != before) {
+				cancelSeeking(type);
+				return;
+			}
+			progress = *adjusted;
+		}
+	}
 	if (const auto data = getData(type)) {
 		seekStreamed(data, progress, false);
 	}
@@ -1486,6 +1551,19 @@ void Instance::emitUpdate(AudioMsgId::Type type, CheckCallback check) {
 		}
 
 		auto finished = false;
+		if (Extera::Plugins::HasUiHook(u"player_progress"_q)) {
+			if (const auto document = state.id.audio()) {
+				const auto frequency = state.frequency;
+				Extera::Plugins::NotifyPlayback(
+					type == AudioMsgId::Type::Voice,
+					document->session().data().message(state.id.contextId()),
+					document->id,
+					frequency ? state.position * 1000 / frequency : 0,
+					frequency ? state.length * 1000 / frequency : document->duration(),
+					IsPausedOrPausing(state.state),
+					IsStoppedOrStopping(state.state));
+			}
+		}
 		_updatedNotifier.fire_copy({state});
 		if (data->isPlaying && state.state == State::StoppedAtEnd) {
 			if (repeat(data) == RepeatMode::One) {

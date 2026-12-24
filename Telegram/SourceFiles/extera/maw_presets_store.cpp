@@ -1070,12 +1070,15 @@ bool RestoreBackup() {
 }
 
 void ShowImportFileDialog(not_null<Window::SessionController*> controller) {
+	const auto weak = base::make_weak(controller);
 	FileDialog::GetOpenPath(
 		nullptr,
 		Tr(u"Импорт пресета настроек (.mawpreset)"_q, u"Import settings preset (.mawpreset)"_q),
 		u"MawGram Presets (*.mawpreset *.json);;All Files (*.*)"_q,
 		[=](const FileDialog::OpenResult &result) {
-			if (result.paths.isEmpty()) {
+			// The session could be closed while the dialog was open.
+			const auto controller = weak.get();
+			if (!controller || result.paths.isEmpty()) {
 				return;
 			}
 			const auto path = result.paths.front();
@@ -1167,6 +1170,12 @@ void ShowExportPresetBox(not_null<Window::SessionController*> controller) {
 					{ u"settings"_q, ExportCurrentSafe() },
 				};
 				const auto bytes = QJsonDocument(payload).toJson(QJsonDocument::Indented);
+				const auto weak = base::make_weak(controller);
+				const auto toast = [=](const QString &text) {
+					if (const auto strong = weak.get()) {
+						strong->showToast(text);
+					}
+				};
 				box->closeBox();
 				FileDialog::GetWritePath(
 					nullptr,
@@ -1181,13 +1190,13 @@ void ShowExportPresetBox(not_null<Window::SessionController*> controller) {
 						if (file.open(QIODevice::WriteOnly)) {
 							file.write(bytes);
 							if (file.commit()) {
-								controller->showToast(Tr(
+								toast(Tr(
 									u"Пресет сохранён! Теперь его можно скинуть другу"_q,
 									u"Preset saved! You can now share it with friends"_q));
 								return;
 							}
 						}
-						controller->showToast(Tr(u"Ошибка сохранения файла"_q, u"Failed to save file"_q));
+						toast(Tr(u"Ошибка сохранения файла"_q, u"Failed to save file"_q));
 					});
 			});
 		box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });

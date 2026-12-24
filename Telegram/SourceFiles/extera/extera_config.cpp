@@ -53,6 +53,14 @@ constexpr auto kResolvedCacheLimit = 512;
 		{ u"ghost_online"_q, true },
 		{ u"ghost_typing"_q, true },
 		{ u"ghost_offline"_q, true },
+		{ u"ghost_exceptions"_q, QString() },
+		{ u"ghost_schedule"_q, false },
+		{ u"ghost_silent"_q, false },
+		{ u"ghost_story_prompt"_q, false },
+		{ u"maw_deleted_media"_q, true },
+		{ u"maw_deleted_media_limit"_q, 1 },
+		{ u"maw_strip_tracking"_q, true },
+		{ u"maw_pause_on_record"_q, true },
 		{ u"ayu_keep_deleted"_q, true },
 		{ u"plugins_guard"_q, 0 },
 		{ u"ai_chat_main"_q, true },
@@ -401,6 +409,7 @@ void Config::load() {
 	ResolvedCache().clear();
 	auto migrated = false;
 	auto file = QFile(path());
+	_freshProfile = !file.exists();
 	if (file.open(QIODevice::ReadOnly)) {
 		const auto raw = file.readAll();
 		file.close();
@@ -421,6 +430,9 @@ void Config::load() {
 			? _values.value(key).toBool()
 			: fallback;
 	};
+	// Written since the version that already had the "ghost_*" migration.
+	const auto launchedBefore = _values.contains(
+		u"maw_migrated_rail_ai_068"_q);
 	if (!_values.contains(u"migrated_local_premium"_q)) {
 		_values.insert(u"local_premium"_q, false);
 		_values.insert(u"migrated_local_premium"_q, true);
@@ -461,18 +473,29 @@ void Config::load() {
 		}
 		_values.insert(u"migrated_ayu_keep_deleted"_q, true);
 	}
-	if (!_values.contains(u"ghost_read"_q)) {
-		const auto ghost = features && old(u"ayu_ghost"_q, false);
-		for (const auto &key : {
-				u"read"_q,
-				u"stories"_q,
-				u"online"_q,
-				u"typing"_q,
-				u"offline"_q }) {
-			_values.insert(
-				u"ghost_"_q + key,
-				ghost && old(u"ayu_ghost_"_q + key, true));
+	// Values equal to Defaults() are not stored, so a missing "ghost_*" key
+	// means "enabled" and must not be treated as "not migrated yet".
+	if (!_values.contains(u"maw_migrated_ghost_07"_q)) {
+		const auto keys = {
+			u"read"_q,
+			u"stories"_q,
+			u"online"_q,
+			u"typing"_q,
+			u"offline"_q,
+		};
+		const auto migratedBefore = launchedBefore
+			|| ranges::any_of(keys, [&](const QString &key) {
+				return _values.contains(u"ghost_"_q + key);
+			});
+		if (!migratedBefore) {
+			const auto ghost = features && old(u"ayu_ghost"_q, false);
+			for (const auto &key : keys) {
+				_values.insert(
+					u"ghost_"_q + key,
+					ghost && old(u"ayu_ghost_"_q + key, true));
+			}
 		}
+		_values.insert(u"maw_migrated_ghost_07"_q, true);
 	}
 	if (migrated || _values.size() != beforeCount) {
 		_saveTimer.callOnce(kSaveDelay);
@@ -490,7 +513,7 @@ void Config::applyInstallChoice(const QStringList &paths) {
 		const auto stored = _values.value(u"install_conf"_q).toString();
 		if (content.isEmpty() || stored == content) {
 			return;
-		} else if (stored.isEmpty() && !_values.isEmpty()) {
+		} else if (stored.isEmpty() && !_freshProfile) {
 			setString(u"install_conf"_q, content);
 			return;
 		}
@@ -648,6 +671,8 @@ void Config::reset() {
 	for (const auto &key : keys) {
 		set(key, Defaults().value(key));
 	}
+	// A new profile starts with the ghost mode turned off.
+	SetGhostAll(false);
 }
 
 void Config::clearResolvedCache() {
@@ -806,19 +831,6 @@ rpl::producer<bool> GhostActiveValue() {
 	}) | rpl::distinct_until_changed();
 }
 
-[[nodiscard]] std::set<uint64> &GhostReadAllowed() {
-	static auto result = std::set<uint64>();
-	return result;
-}
-
-void AllowGhostRead(uint64 peerId) {
-	GhostReadAllowed().emplace(peerId);
-}
-
-bool ConsumeGhostRead(uint64 peerId) {
-	return GhostReadAllowed().erase(peerId) > 0;
-}
-
 bool GhostActive() {
 	for (const auto &key : GhostKeys()) {
 		if (Bool(key)) {
@@ -872,10 +884,6 @@ bool GhostTyping() {
 
 bool GhostOffline() {
 	return GhostOption(u"ghost_offline"_q);
-}
-
-bool GhostReadAfterAction() {
-	return GhostRead() && Bool(u"ayu_ghost_read_after"_q);
 }
 
 bool SaveDeleted() {

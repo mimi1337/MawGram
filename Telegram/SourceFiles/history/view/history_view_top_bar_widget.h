@@ -227,6 +227,7 @@ private:
 	Ui::PeerBadge _titleBadge;
 	Ui::Text::String _title;
 	int _titleNameVersion = 0;
+	int _exdTitleGeneration = 0;
 
 	int _selectedCount = 0;
 	bool _canDelete = false;

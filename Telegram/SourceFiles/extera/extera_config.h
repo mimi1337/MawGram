@@ -48,6 +48,7 @@ private:
 	rpl::event_stream<QString> _changes;
 	base::Timer _saveTimer;
 	bool _loaded = false;
+	bool _freshProfile = false;
 
 };
 
@@ -64,12 +65,9 @@ void SetKeepLocallyFor(uint64 peerId, bool value);
 [[nodiscard]] const QStringList &GhostKeys();
 void SetGhostAll(bool enabled);
 [[nodiscard]] rpl::producer<bool> GhostActiveValue();
-void AllowGhostRead(uint64 peerId);
-[[nodiscard]] bool ConsumeGhostRead(uint64 peerId);
 [[nodiscard]] bool GhostRead();
 [[nodiscard]] bool GhostStories();
 [[nodiscard]] bool GhostOffline();
-[[nodiscard]] bool GhostReadAfterAction();
 [[nodiscard]] bool GhostOnline();
 [[nodiscard]] bool GhostTyping();
 [[nodiscard]] bool SaveDeleted();

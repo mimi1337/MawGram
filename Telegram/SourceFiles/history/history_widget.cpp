@@ -538,6 +538,62 @@ HistoryWidget::HistoryWidget(
 					setFieldText({ text, {} });
 				}
 				_field->setFocus();
+			},
+			[=]() -> QJsonObject {
+				if (!weak || !_history || !_send) {
+					return {};
+				}
+				const auto reply = _replyTo;
+				const auto pos = _send->mapToGlobal(QPoint());
+				const auto type = _send->type();
+				return QJsonObject{
+					{ u"dialog_id"_q, double(Extera::Plugins::DialogId(_history->peer)) },
+					{ u"scheduled"_q, false },
+					{ u"reply"_q, double(reply.messageId.msg.bare) },
+					{ u"reply_dialog"_q, reply.messageId.peer
+						? double(Extera::Plugins::DialogId(_history->owner().peer(reply.messageId.peer)))
+						: 0. },
+					{ u"editing"_q, double(_editMsgId.bare) },
+					{ u"button_x"_q, pos.x() },
+					{ u"button_y"_q, pos.y() },
+					{ u"button_w"_q, _send->width() },
+					{ u"button_h"_q, _send->height() },
+					{ u"button_visible"_q, _send->isVisible() },
+					{ u"can_submit"_q, type == Ui::SendButton::Type::Send
+						|| type == Ui::SendButton::Type::Schedule },
+					{ u"button_enabled"_q, _send->isEnabled() },
+					{ u"record"_q, type == Ui::SendButton::Type::Record
+						|| type == Ui::SendButton::Type::Round },
+				};
+			},
+			[=](const QString &op, int64 id) {
+				if (!weak || !_history) {
+					return false;
+				}
+				if (op == u"submit"_q) {
+					if (!_send || !_send->isVisible() || !_send->isEnabled()
+						|| (_send->type() != Ui::SendButton::Type::Send
+							&& _send->type() != Ui::SendButton::Type::Schedule)) {
+						return false;
+					}
+					sendButtonClicked();
+				} else if (op == u"hide_popup"_q) {
+					hideSelectorControlsAnimated();
+				} else if (op == u"refresh_send"_q) {
+					updateSendButtonType();
+				} else if (op == u"reply"_q && !id) {
+					cancelReply();
+				} else if (op == u"reply"_q && id > 0) {
+					const auto full = FullMsgId(_history->peer->id, MsgId(id));
+					const auto item = _history->owner().message(full);
+					if (!item || !item->isRegular()) {
+						return false;
+					}
+					replyToMessage(item, {});
+				} else {
+					return false;
+				}
+				return true;
 			});
 	}
 	if (session().settings().shouldShowStashHint()) {
@@ -1277,10 +1333,13 @@ HistoryWidget::HistoryWidget(
 		if (action.replaceMediaOf) {
 		} else if (action.options.scheduled) {
 			cancelReplyOrSuggest(lastKeyboardUsed);
-			crl::on_main(this, [=, history = action.history] {
-				controller->showSection(
-					std::make_shared<HistoryView::ScheduledMemento>(history));
-			});
+			if (!action.options.mawGhostScheduled) {
+				crl::on_main(this, [=, history = action.history] {
+					controller->showSection(
+						std::make_shared<HistoryView::ScheduledMemento>(
+							history));
+				});
+			}
 		} else {
 			fastShowAtEnd(action.history);
 			if (!_justMarkingAsRead
@@ -2483,6 +2542,15 @@ void HistoryWidget::updateExdMathGhost() {
 }
 
 void HistoryWidget::fieldChanged() {
+	if (_peer) {
+		[[maybe_unused]] const auto ignored
+			= Extera::Plugins::InterceptClientEvent(
+				u"compose_changed"_q,
+				nullptr,
+				QJsonObject{
+					{ u"dialog_id"_q, double(Extera::Plugins::DialogId(_peer)) },
+				});
+	}
 	const auto original = _field->getLastText();
 	updateExdMathGhost();
 	if (const auto math = Extera::InlineMathResult(original)) {
@@ -6776,6 +6844,14 @@ void HistoryWidget::finishAnimating() {
 
 void HistoryWidget::chooseAttach(
 		std::optional<bool> overrideSendImagesAsPhotos) {
+	if (_peer && Extera::Plugins::InterceptClientEvent(
+			u"attach_menu"_q,
+			nullptr,
+			QJsonObject{
+				{ u"dialog_id"_q, double(Extera::Plugins::DialogId(_peer)) },
+			})) {
+		return;
+	}
 	if (_editMsgId) {
 		if (_replaceMedia) {
 			startMediaReplace();
@@ -9818,7 +9894,17 @@ void HistoryWidget::handlePeerMigration() {
 		channel->session().api().chatParticipants().requestCountDelayed(
 			channel);
 	} else {
+		const auto wasMigrated = _migrated;
 		_migrated = _history->migrateFrom();
+		if (_migrated != wasMigrated) {
+			// setHistory() removes these marks when the chat is closed.
+			if (_migrated) {
+				MarkHistoryDisplayed(_migrated);
+			}
+			if (wasMigrated) {
+				UnmarkHistoryDisplayed(wasMigrated);
+			}
+		}
 		_list->notifyMigrateUpdated();
 		setupPinnedTracker();
 		setupGroupCallBar();
@@ -10108,6 +10194,14 @@ void HistoryWidget::setupPinnedTracker() {
 void HistoryWidget::checkPinnedBarState() {
 	Expects(_pinnedTracker != nullptr);
 	Expects(_list != nullptr);
+
+	[[maybe_unused]] const auto pinnedHook
+		= Extera::Plugins::InterceptClientEvent(
+			u"pinned_update"_q,
+			nullptr,
+			QJsonObject{
+				{ u"dialog_id"_q, double(Extera::Plugins::DialogId(_peer)) },
+			});
 
 	const auto hiddenId = _peer->canPinMessages()
 		? MsgId(0)
@@ -11591,6 +11685,20 @@ void HistoryWidget::updateTopBarSelection(bool keepFocus) {
 	auto selectedState = _list->getSelectionState();
 	_nonEmptySelection = (selectedState.count > 0)
 		|| selectedState.textSelected;
+	if (const auto now = (selectedState.count > 0)
+		; _exdSelectionActive != now) {
+		_exdSelectionActive = now;
+		[[maybe_unused]] const auto ignored
+			= Extera::Plugins::InterceptClientEvent(
+				now ? u"selection_start"_q : u"selection_end"_q,
+				nullptr,
+				QJsonObject{
+					{ u"dialog_id"_q, double(_peer
+						? Extera::Plugins::DialogId(_peer)
+						: 0) },
+					{ u"count"_q, selectedState.count },
+				});
+	}
 	_topBar->showSelected(selectedState);
 
 	if ((selectedState.count > 0) && _composeSearch) {

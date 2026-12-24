@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_sending.h"
+#include "extera/maw_ghost.h"
 
 #include "api/api_text_entities.h"
 #include "base/random.h"
@@ -213,6 +214,13 @@ void SendExistingMedia(
 		&& session->welcomeMessages().count(history)
 			>= Data::WelcomeMessagesLimit(session)) {
 		return;
+	}
+
+	if (!session->ephemeralMessages().wouldSendMedia(
+			peer,
+			message.action.replyTo,
+			message.textWithTags.text)) {
+		Maw::Ghost::ApplyScheduling(history, message.action.options);
 	}
 
 	message.action.clearDraft = false;

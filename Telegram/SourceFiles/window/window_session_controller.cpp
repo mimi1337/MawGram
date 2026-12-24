@@ -1774,17 +1774,40 @@ SessionController::SessionController(
 	Exd::TtlSaver::Start(session);
 	base::call_delayed(3000, this, [=] {
 		const auto report = Exd::CrashLog::TakeNewReport();
-		if (report.isEmpty()) {
+		if (!report) {
 			return;
 		}
+		const auto path = report->path;
+		const auto details = tr::lng_exd_crash_info(
+			tr::now,
+			lt_time,
+			report->time,
+			lt_reason,
+			report->reason);
+		const auto plugin = report->pluginCrash ? report->plugin : QString();
+		const auto hasDetails = !report->time.isEmpty()
+			|| !report->reason.isEmpty();
 		show(Box([=](not_null<Ui::GenericBox*> box) {
 			box->setTitle(tr::lng_exd_crash_title());
 			box->addRow(object_ptr<Ui::FlatLabel>(
 				box,
-				tr::lng_exd_crash_text(),
+				(plugin.isEmpty()
+					? tr::lng_exd_crash_text()
+					: tr::lng_exd_crash_plugin_text(
+						lt_plugin,
+						rpl::single(plugin))),
 				st::boxLabel));
+			if (hasDetails) {
+				box->addRow(
+					object_ptr<Ui::FlatLabel>(
+						box,
+						rpl::single(details),
+						st::boxDividerLabel),
+					(st::boxRowPadding
+						+ QMargins(0, st::boxLittleSkip, 0, 0)));
+			}
 			box->addButton(tr::lng_exd_crash_open(), [=] {
-				File::ShowInFolder(report);
+				File::ShowInFolder(path);
 				box->closeBox();
 			});
 			box->addButton(tr::lng_close(), [=] {

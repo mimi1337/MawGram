@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
 https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "menu/menu_send.h"
+#include "extera/extera_plugins.h"
 
 #include "menu/menu_checked_action.h"
 
@@ -857,6 +858,7 @@ FillMenuResult FillSendMenu(
 			desiredPositionOverride);
 	}
 	const auto position = desiredPositionOverride.value_or(QCursor::pos());
+	Extera::Plugins::FillSendMenuExtra(menu);
 	menu->prepareGeometryFor(position);
 	return FillMenuResult::Prepared;
 }

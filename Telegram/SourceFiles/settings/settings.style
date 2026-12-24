@@ -1277,3 +1277,37 @@ exdPdfBox: Box(defaultBox) {
 exdPdfPageSkip: 12px;
 
 exteraCategoryHoverDuration: 140;
+
+exdInstallButtonPadding: 44px;
+exdInstallInlineChipsMax: 240px;
+exdPermButtonsGap: 8px;
+exdPwMeta: FlatLabel(defaultFlatLabel) {
+	minWidth: 10px;
+	maxHeight: 20px;
+	textFg: windowSubTextFg;
+}
+exdInstallWarning: FlatLabel(defaultFlatLabel) {
+	minWidth: 64px;
+	textFg: attentionButtonFg;
+	style: TextStyle(defaultTextStyle) {
+		font: font(12px);
+	}
+}
+exdThreatRowTitle: FlatLabel(exteraThreatTitle) {
+	textFg: windowFg;
+	style: TextStyle(defaultTextStyle) {
+		font: font(15px);
+	}
+}
+exdPermPrimary: RoundButton(exteraInstallButton) {
+	textFg: windowBg;
+	textFgOver: windowBg;
+	textBg: windowActiveTextFg;
+	textBgOver: windowActiveTextFg;
+}
+exdPermSecondary: RoundButton(exteraInstallCancel) {
+	textFg: windowFg;
+	textFgOver: windowFg;
+	textBg: windowBgOver;
+	textBgOver: windowBgRipple;
+}

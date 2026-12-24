@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_session.h"
 
 #include "extera/extera_config.h"
+#include "extera/maw_spy.h"
 
 #include <QtCore/QFile>
 
@@ -2421,6 +2422,9 @@ void Session::exteraMarkDeleted(FullMsgId id) {
 		stream.setVersion(QDataStream::Qt_5_1);
 		stream << qint64(id.msg.bare) << i->second;
 	}
+	if (const auto item = message(id)) {
+		Maw::Spy::KeepDeleted(item);
+	}
 }
 
 void Session::exteraClearDeleted() {
@@ -2433,9 +2437,36 @@ void Session::exteraClearDeleted() {
 	_exteraDeleted.clear();
 	_exteraStored.clear();
 	_exteraStoredLru.clear();
+	Maw::Spy::Clear(_session);
 	QDir(cWorkingDir()
 		+ u"tdata/exd_deleted/"_q
 		+ QString::number(_session->userId().bare)).removeRecursively();
+	if (!destroy.empty()) {
+		notifyItemsAboutToBeDestroyed(destroy);
+		for (const auto &item : destroy) {
+			item->destroy();
+		}
+	}
+}
+
+void Session::exteraClearDeleted(PeerId peerId) {
+	auto destroy = std::vector<not_null<HistoryItem*>>();
+	for (auto i = begin(_exteraDeleted); i != end(_exteraDeleted);) {
+		if (i->peer != peerId) {
+			++i;
+			continue;
+		}
+		if (const auto item = message(*i)) {
+			destroy.push_back(item);
+		}
+		i = _exteraDeleted.erase(i);
+	}
+	_exteraStored.erase(peerId);
+	_exteraStoredLru.erase(
+		ranges::remove(_exteraStoredLru, peerId),
+		end(_exteraStoredLru));
+	Maw::Spy::Clear(_session, peerId);
+	QFile::remove(ExteraDeletedPath(_session, peerId));
 	if (!destroy.empty()) {
 		notifyItemsAboutToBeDestroyed(destroy);
 		for (const auto &item : destroy) {
@@ -3765,6 +3796,7 @@ void Session::removeDependencyMessage(not_null<HistoryItem*> item) {
 void Session::unregisterMessage(not_null<HistoryItem*> item) {
 	const auto peerId = item->history()->peer->id;
 	const auto itemId = item->id;
+	Extera::Plugins::NotifyMessageRemoved(item);
 	_itemRemoved.fire_copy(item);
 	if (item->hasPossibleRestrictions()) {
 		_possiblyRestricted.remove(item);

@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_stories.h"
 
 #include "extera/extera_config.h"
+#include "extera/maw_ghost.h"
 
 #include "base/unixtime.h"
 #include "apiwrap.h"
@@ -1403,7 +1404,7 @@ void Stories::sendMarkAsReadRequest(
 		checkQuitPreventFinished();
 	};
 
-	if (Extera::GhostStories()) {
+	if (Maw::Ghost::HidesStories(peer)) {
 		finish();
 		return;
 	}
@@ -1442,8 +1443,16 @@ void Stories::sendMarkAsReadRequests() {
 void Stories::sendIncrementViewsRequests() {
 	if (_incrementViewsPending.empty()) {
 		return;
-	} else if (Extera::GhostStories()) {
-		_incrementViewsPending.clear();
+	}
+	for (auto i = begin(_incrementViewsPending)
+		; i != end(_incrementViewsPending);) {
+		if (Maw::Ghost::HidesStories(_owner->peer(i->first))) {
+			i = _incrementViewsPending.erase(i);
+		} else {
+			++i;
+		}
+	}
+	if (_incrementViewsPending.empty()) {
 		checkQuitPreventFinished();
 		return;
 	}

@@ -403,11 +403,48 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
     ) if r and home)
     blocked_suffixes = (".pyd", ".so", ".dll", ".dylib", ".exe", ".com", ".scr", ".bat", ".cmd", ".ps1",
                         ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msi", ".msc", ".lnk", ".pif",
-                        ".hta", ".cpl", ".reg", ".sh", ".command", ".app", ".pth")
+                        ".hta", ".cpl", ".reg", ".sh", ".command", ".app", ".pth",
+                        ".py", ".pyc", ".pyo", ".pyw")
     source_exts = (".plugin", ".py", ".pyc", ".elyx", ".eaf", ".zip")
     sealed = {"nt", "posix", "_thread", "_uuid", "winreg", "_winreg", "_winapi", "msvcrt", "_overlapped",
               "pwd", "grp", "cffi", "_cffi_backend", "_imp", "PIL._imaging", "_socket",
               "_posixsubprocess", "_tkinter", "_io", "ctypes", "_ctypes", "dev_server", "exd_sandbox"}
+
+    # Top-level entries of the files directory that belong to MawGram, to shared
+    # plugin services or to the Python runtime. They are never plugin-owned even
+    # when the plugin id is a substring of their name (for example "plugin",
+    # "plug" or "deps" inside "plugin_deps"). plugin_deps and elyx_local_libs
+    # are Python import roots, so a name match there would let a plugin plant
+    # code that another plugin imports and executes.
+    reserved_files_names = {
+        "plugins", "settings", "tdata", "tupdates", "modules", "python", "python3", "python311",
+        "python312", "python313", "debuglogs", "exd_crashes", "crashes", "tgws-lib", "plugin_deps",
+        "plugin_home", "plugin_tmp", "plugin_cache", "plugin_images", "plugin_videos",
+        "plugin_audios", "plugin_documents", "elyx_local_libs", "ai_ports", "plugin_guard",
+        "starting.lock", "plugin_hang.lock", "log.txt", "extera_config.json", "exd_install.conf",
+        "exd_fuzz.txt", "exd_test.enable", "data", "data_config", "templates", "test_evidence",
+        "testing", "__pycache__", "sitecustomize.py", "usercustomize.py",
+    }
+
+    def top_entry(root):
+        if root and _sw(root, files_root + sep):
+            rel = root[_len(files_root) + 1:]
+            cut = _find(rel, sep)
+            return _lower(rel[:cut] if cut >= 0 else rel)
+        return ""
+
+    for known_root in (plugins_root, settings_root, tdata_root, deps_root, fake_home, tmp_root,
+                       sdk_root, runtime_root, app_root, absolute(sys.prefix), absolute(sys.base_prefix)):
+        entry = top_entry(known_root)
+        if entry:
+            _sadd(reserved_files_names, entry)
+
+    # Import roots that must stay read-only for plugins regardless of their name.
+    protected_write_roots = tuple(root for root in (
+        deps_root,
+        absolute(os.path.join(files_dir, "elyx_local_libs")),
+        absolute(os.path.join(files_dir, "ai_ports")),
+    ) if root)
 
     # State
     state_path = os.path.join(settings_dir, "_sandbox.json")
@@ -420,12 +457,14 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
     for key, values in (stored.get("paths") or {}).items():
         if _type(key) is _str and _type(values) is _list:
             paths_allowed[key] = {v for v in values if _type(v) is _str}
+    own_ports = {}
     net_rules = {}
     for key, rules in (stored.get("net") or {}).items():
         if _type(key) is _str and _type(rules) is _dict:
             net_rules[key] = {d: r for d, r in rules.items() if _type(d) is _str and r in ("allow", "deny")}
+    perm_keys = ("messages.read", "messages.send", "network", "files", "intents", "settings", "hooks", "native")
     extra_keys = ("clipboard", "links", "notify", "files_read", "files_write", "msg_send", "msg_edit",
-                  "msg_delete", "process", "native")
+                  "msg_delete", "process", "native", "declared", "existing") + _tuple("p:" + k for k in perm_keys)
     try:
         guard_level = [max(0, min(2, int(level)))]
     except Exception:
@@ -437,6 +476,12 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
         if _type(key) is _str and _type(rules) is _dict:
             extra_rules[key] = {d: r for d, r in rules.items()
                                 if d in extra_keys and r in ("allow", "deny", "ask")}
+    plugin_levels = {}
+    for key, value in (stored.get("levels") or {}).items():
+        if _type(key) is _str and value in (0, 1, 2):
+            plugin_levels[key] = value
+    perm_once = set()
+    perm_snooze = {}
     files_granted = {}
     once = set()
     leak_once = set()
@@ -503,6 +548,34 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
         "leak_text": ("Плагин «{name}» пытается отправить {target}. Отправка остановлена.",
                       "Plugin \"{name}\" is trying to send {target}. Sending is paused."),
         "leak_disable": ("Отключить плагин", "Disable Plugin"),
+        "perm_off": ("Плагину «{name}» не выдано разрешение: {target}.",
+                     "Plugin \"{name}\" has no permission: {target}."),
+        "perm_messages_read": ("Плагин «{name}» запрашивает доступ к чтению чатов и сообщений.",
+                               "Plugin \"{name}\" requests access to read chats and messages."),
+        "perm_messages_send": ("Плагин «{name}» запрашивает отправку, изменение и удаление сообщений.",
+                               "Plugin \"{name}\" requests to send, edit and delete messages."),
+        "perm_network_to": ("Плагин «{name}» запрашивает доступ в интернет: {target}.",
+                            "Plugin \"{name}\" requests Internet access: {target}."),
+        "perm_network": ("Плагин «{name}» запрашивает доступ в интернет.",
+                         "Plugin \"{name}\" requests Internet access."),
+        "perm_files": ("Плагин «{name}» запрашивает доступ к файлам вне своей папки.",
+                       "Plugin \"{name}\" requests access to files outside its folder."),
+        "perm_intents": ("Плагин «{name}» запрашивает открытие ссылок.",
+                         "Plugin \"{name}\" requests to open links."),
+        "perm_settings": ("Плагин «{name}» запрашивает изменение настроек аккаунта и приложения.",
+                          "Plugin \"{name}\" requests to change account and app settings."),
+        "perm_hooks": ("Плагин «{name}» запрашивает перехват функций клиента.",
+                       "Plugin \"{name}\" requests to intercept client functions."),
+        "perm_native": ("Плагин «{name}» запрашивает загрузку нативных библиотек.",
+                        "Plugin \"{name}\" requests to load native libraries."),
+        "perm_name_messages_read": ("чтение сообщений", "read messages"),
+        "perm_name_messages_send": ("отправка сообщений", "send messages"),
+        "perm_name_network": ("интернет", "Internet"),
+        "perm_name_files": ("файлы", "files"),
+        "perm_name_intents": ("ссылки", "links"),
+        "perm_name_settings": ("настройки", "settings"),
+        "perm_name_hooks": ("перехват функций", "function hooks"),
+        "perm_name_native": ("нативные библиотеки", "native libraries"),
         "internet_off": ("Плагину «{name}» запрещён доступ в интернет.",
                          "Plugin \"{name}\" is not allowed to access the Internet."),
         "leak_session": ("ключи сессии Telegram", "Telegram session keys"),
@@ -565,8 +638,9 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
         extras = []
         for plugin_id, rules in _ditems(extra_rules):
             _append(extras, escape(plugin_id) + ":{" + _join(",", [escape(d) + ":" + escape(r) for d, r in _ditems(rules)]) + "}")
+        levels = [escape(k) + ":%d" % v for k, v in _ditems(plugin_levels)]
         data = ("{\"paths\":{" + _join(",", parts) + "},\"net\":{" + _join(",", nets)
-                + "},\"extra\":{" + _join(",", extras) + "}}")
+                + "},\"extra\":{" + _join(",", extras) + "},\"levels\":{" + _join(",", levels) + "}}")
         tmp_path = state_path + ".tmp"
         try:
             with _open(tmp_path, "w", encoding="utf-8") as handle:
@@ -645,8 +719,36 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
 
     def owned_name(plugin_id, name):
         key = _join("", [c for c in _lower(plugin_id) if ("a" <= c <= "z") or ("0" <= c <= "9")])
-        flat = _join("", [c for c in _lower(name) if ("a" <= c <= "z") or ("0" <= c <= "9")])
-        return _len(key) >= 3 and key in flat
+        if _len(key) < 3:
+            return False
+        low = _lower(name)
+        plain = _rstrip(_split(low, ":")[0], ". ") if win else low
+        if low in reserved_files_names or plain in reserved_files_names:
+            return False
+        # Match whole alphanumeric tokens instead of an arbitrary substring.
+        # A plugin owns "myplugin", "myplugin_data" or "my_plugin-cache", but
+        # not "xmypluginy" or "plugindeps" just because the id occurs inside.
+        tokens = []
+        current = []
+        for ch in plain:
+            if ("a" <= ch <= "z") or ("0" <= ch <= "9"):
+                _append(current, ch)
+            elif current:
+                _append(tokens, _join("", current))
+                current = []
+        if current:
+            _append(tokens, _join("", current))
+        if not tokens:
+            return False
+        for start in _range(_len(tokens)):
+            part = ""
+            for end in _range(start, _len(tokens)):
+                part = part + tokens[end]
+                if part == key:
+                    return True
+                if _len(part) >= _len(key) and (_sw(part, key) or _ew(part, key)):
+                    return True
+        return False
 
     def own_source(plugin_id, path):
         key = plugins_root + sep + norm(plugin_id)
@@ -671,6 +773,9 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             for suffix in blocked_suffixes:
                 if _ew(plain, suffix):
                     return "hard"
+            for root in protected_write_roots:
+                if inside(path, root):
+                    return "hard"
         for root in own_paths(plugin_id) + shared_rw:
             if root and inside(path, root):
                 return "allow"
@@ -692,10 +797,12 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             rest = [p for p in _split(path[_len(plugins_root):], sep) if p]
             if not rest:
                 return "allow" if listing else "hard"
-            head = rest[0]
+            head = _lower(rest[0])
             if head in (".data", ".cache", "elyxplugins"):
                 if _len(rest) == 1:
                     return "allow" if (listing or not write) else "hard"
+                if head == "elyxplugins" and write:
+                    return "hard"
                 if rest[1] == norm(plugin_id):
                     return "allow"
                 if head == "elyxplugins" and not write and importing:
@@ -714,7 +821,10 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             return "allow"
         if inside(path, files_root):
             rest = [p for p in _split(path[_len(files_root):], sep) if p]
-            if rest and owned_name(plugin_id, rest[0]):
+            # Only a directory (existing or new) can be plugin-owned: an
+            # existing top-level file belongs to the application (the old
+            # layout keeps the executable and runtime next to the plugins).
+            if rest and owned_name(plugin_id, rest[0]) and not is_file(files_root + sep + rest[0]):
                 return "allow"
             if not write and _len(rest) > 1 and rest[0] == "elyx_local_libs" and rest[1] == norm(plugin_id):
                 return "allow"
@@ -775,7 +885,29 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
         return False
 
     # Prompts
-    def ask(kind, plugin_id, target, buttons, message=None):
+    def code_value(value, depth=0):
+        kind = _type(value)
+        if value is None or kind in (_bool, _int, float):
+            return _str(value)
+        if kind is _str:
+            text = value if _len(value) <= 160 else value[:157] + "..."
+            return "\"" + _replace(_replace(text, "\\", "\\\\"), "\"", "\\\"") + "\""
+        if kind in (_bytes, bytearray):
+            return "<%d bytes>" % _len(value)
+        if kind in (_list, _tuple) and depth < 2:
+            items = [code_value(item, depth + 1) for item in value[:8]]
+            if _len(value) > 8:
+                _append(items, "...")
+            body = _join(", ", items)
+            return ("[" + body + "]") if kind is _list else ("(" + body + (",)" if _len(items) == 1 else ")"))
+        name = getattr(kind, "__name__", "object")
+        return "<" + (name if _type(name) is _str else "object") + ">"
+
+    def call_code(name, args=()):
+        values = [code_value(value) for value in _list(args or ())[:6]]
+        return name + "(" + _join(", ", values) + ")"
+
+    def ask(kind, plugin_id, target, buttons, message=None, wait=True, code=None):
         key = kind + "\x00" + plugin_id + "\x00" + target
         with mutex:
             token = _dget(pending_keys, key)
@@ -798,6 +930,8 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
         if fresh:
             if message is None:
                 message = text(_dget(prompt_texts, kind, "path_text"), target)
+            if code:
+                message = message + "\x1f" + code
             data = "[" + _join(",", ["{\"which\":%d,\"text\":%s,\"value\":%s}" % (which, escape(label), escape(value))
                                      for label, value, which in buttons]) + "]"
             try:
@@ -805,12 +939,12 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             except _Err:
                 answer(token, "deny")
                 return
-        if _get_ident() == main_ident:
+        if not wait or _get_ident() == main_ident or _get_ident() in getattr(host, "_loading_threads", ()):
             return
         waiter.acquire(True, 120)
 
-    prompt_texts = {"net": "lan_text", "udp": "udp_text", "path": "path_text", "process": "process_text",
-                    "native": "native_text"}
+    prompt_texts = {"net": "net_text", "lan": "lan_text", "udp": "udp_text", "path": "path_text",
+                    "process": "process_text", "native": "native_text"}
 
     def answer(token, value):
         if _type(token) is not _str or _type(value) is not _str:
@@ -831,7 +965,18 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
                     changed = True
                 elif value == "disable":
                     _append(disable_queue, plugin_id)
-            elif entry["kind"] in ("net", "udp"):
+            elif entry["kind"] == "perm":
+                if value == "always":
+                    _dset(extra_rules.setdefault(plugin_id, {}), "p:" + target, "allow")
+                    changed = True
+                elif value == "once":
+                    _sadd(perm_once, plugin_id + "\x00" + target)
+                elif value == "deny":
+                    _dset(extra_rules.setdefault(plugin_id, {}), "p:" + target, "deny")
+                    changed = True
+                else:
+                    _dset(perm_snooze, plugin_id + "\x00" + target, _monotonic())
+            elif entry["kind"] in ("net", "lan", "udp"):
                 if value == "always":
                     _dset(net_rules.setdefault(plugin_id, {}), target, "allow")
                     changed = True
@@ -994,8 +1139,16 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             toast(plugin_id, "denied_net", domain)
             journal_block(plugin_id, "net:" + domain)
             return "MawGram sandbox: connection to %s is denied" % domain
+        if not local:
+            network = perm_state(plugin_id, "network")
+            if network == "deny" or (network is None and guard_level[0] > 0
+                                     and not perm_check(plugin_id, "network", True, True, domain,
+                                                        ("socket.sendto" if udp else "socket.connect")
+                                                        + "(\"" + name + "\")")):
+                journal_block(plugin_id, "net:" + domain)
+                return "MawGram sandbox: Internet access is not allowed for this plugin"
         journal_net(plugin_id, domain)
-        if not local and not udp:
+        if not local and not udp and guard_level[0] > 0:
             return None
         if rule == "allow":
             return None
@@ -1003,12 +1156,13 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
         if stamp in once:
             _sdiscard(once, stamp)
             return None
-        kind = "net" if local else "udp"
+        kind = "udp" if (udp and not local) else ("lan" if local else "net")
+        prompt = "lan_text" if local else ("udp_text" if udp else "net_text")
         ask(kind, plugin_id, key, (
             (text("net_always"), "always", -1),
             (text("net_once"), "once", -3),
             (text("deny"), "deny", -2),
-        ), text(prompt_texts[kind], domain))
+        ), text(prompt, domain), True, ("socket.sendto" if udp else "socket.connect") + "(\"" + name + "\")")
         rule = _dget(_dget(net_rules, plugin_id, {}), key)
         if rule == "allow" or stamp in once:
             _sdiscard(once, stamp)
@@ -1047,19 +1201,120 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
     def extra_rule(owner, key):
         return _dget(_dget(extra_rules, owner, {}), key)
 
+    # Permissions
+    def declared_perms(owner):
+        try:
+            record = host._records.get(owner)
+            meta = getattr(record, "meta", None) or {}
+            values = meta.get("permissions") or ()
+            return [v for v in values if _type(v) is _str]
+        except _Err:
+            return []
+
+    def plugin_level(owner):
+        return _dget(plugin_levels, owner, 1)
+
+    trusted_owners = {}
+
+    def trusted_owner(owner):
+        if owner in ("", UNKNOWN):
+            return False
+        cached = _dget(trusted_owners, owner, None)
+        if cached is not None:
+            return cached
+        try:
+            record = host._records.get(owner)
+            result = bool(record) and bool(host.is_trusted_file(record.path))
+        except _Err:
+            result = False
+        _dset(trusted_owners, owner, result)
+        return result
+
+    def perm_state(owner, key):
+        if owner == "":
+            return "allow"
+        if owner == UNKNOWN or key not in perm_keys:
+            return "deny"
+        level = plugin_level(owner)
+        if level == 0:
+            return "deny"
+        if key == "native" and level != 2 and guard_level[0] < 2 and not trusted_owner(owner):
+            return "deny"
+        rule = extra_rule(owner, "p:" + key)
+        if rule in ("allow", "deny"):
+            return rule
+        if level == 2 or (key in declared_perms(owner) and extra_rule(owner, "declared") == "allow"):
+            return "allow"
+        if (owner + "\x00" + key) in perm_once:
+            return "allow"
+        return None
+
+    def perm_check(owner, key, prompt=True, wait=True, detail=None, code=None):
+        state = perm_state(owner, key)
+        if state == "allow":
+            return True
+        snoozed = _monotonic() - _dget(perm_snooze, owner + "\x00" + key, -1000.0) < 300.0
+        if state is None and prompt and snoozed:
+            return False
+        if state is None and prompt:
+            ask("perm", owner, key, (
+                (text("net_always"), "always", -1),
+                (text("net_once"), "once", -3),
+                (text("deny"), "deny", -2),
+            ), text("perm_" + _replace(key, ".", "_") + ("_to" if detail else ""), detail or ""), wait, code)
+            after = perm_state(owner, key)
+            if after == "allow":
+                return True
+            if after is None:
+                return False
+        journal_block(owner, "perm:" + key)
+        if state == "deny" or prompt:
+            toast(owner, "perm_off", text("perm_name_" + _replace(key, ".", "_")))
+        return False
+
+    def raw_perm(method):
+        if not method:
+            return "settings"
+        if _sw(method, ("help.", "langpack.")):
+            return None
+        group = method[:_find(method, ".")] if _find(method, ".") > 0 else method
+        action = method[_find(method, ".") + 1:]
+        if group in ("account", "auth"):
+            return "settings"
+        reads = ("get", "search", "check", "read", "export", "list")
+        if group in ("messages", "channels", "contacts", "users", "photos", "updates", "upload", "stories",
+                     "phone", "folders", "chatlists", "premium", "stats"):
+            if _sw(action, reads) and not _sw(action, "readhistory"):
+                return "messages.read"
+            if group in ("contacts", "users", "photos") or _sw(action, ("update", "toggle", "set", "save",
+                                                                          "join", "leave", "create", "invite")):
+                return "settings"
+            return "messages.send"
+        if _sw(action, reads):
+            return "messages.read"
+        return "settings"
+
     def gate_quiet(owner, kind):
-        if kind == "native" and guard_level[0] < 2:
+        if kind == "native" and guard_level[0] < 2 and not trusted_owner(owner):
             return False
         return extra_rule(owner, kind) == "allow"
 
-    def gate(owner, kind):
+    def gate(owner, kind, code=None):
         rule = extra_rule(owner, kind)
         if rule == "deny":
             return False
         if kind == "process" and guard_level[0] < 1:
             return False
-        if kind == "native" and guard_level[0] < 2:
+        if kind == "native" and guard_level[0] < 2 and not trusted_owner(owner):
             return False
+        if kind == "native":
+            # The highest level promises system access on request, so the request
+            # below is enough there, a second one for the permission is not needed.
+            if guard_level[0] >= 2:
+                if perm_state(owner, "native") == "deny":
+                    return False
+            elif not perm_check(owner, "native", True, True, None, code):
+                return False
         if rule == "allow":
             return True
         if owner == UNKNOWN:
@@ -1067,7 +1322,7 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
         ask(kind, owner, kind, (
             (text("path_allow"), "allow", -1),
             (text("deny"), "deny", -2),
-        ))
+        ), None, True, code)
         return extra_rule(owner, kind) == "allow"
 
     # Decisions
@@ -1088,8 +1343,11 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             journal_block(plugin_id, "path:" + path)
             if not inside(path, settings_root) and not inside(path, plugins_root):
                 toast(plugin_id, "hard")
-            return "MawGram sandbox: access to protected files is blocked"
-        if extra_rule(plugin_id, "files_write" if write else "files_read") == "deny":
+            return ("MawGram sandbox: access to protected files is blocked, "
+                    "store plugin data in file_utils.get_plugin_dir()")
+        if extra_rule(plugin_id, "files_write" if write else "files_read") == "deny" \
+                or not perm_check(plugin_id, "files", True, True, None,
+                                  "open(" + code_value(text_path) + ", \"" + ("w" if write else "r") + "\")"):
             journal_block(plugin_id, "path:" + folder_key(path))
             toast(plugin_id, "files_off")
             return "MawGram sandbox: file access is disabled for this plugin"
@@ -1100,7 +1358,7 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
         ask("path", plugin_id, folder, (
             (text("path_allow"), "allow", -1),
             (text("deny"), "deny", -2),
-        ))
+        ), None, True, "open(" + code_value(text_path) + ", \"" + ("w" if write else "r") + "\")")
         if path_allowed(plugin_id, path):
             journal_file(plugin_id, folder)
             return None
@@ -1238,9 +1496,9 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             if _type(name) is not _str:
                 return "import:MawGram sandbox: invalid module name"
             top = _split(name, ".")[0]
-            if top in process_modules and gate(owner, "process"):
+            if top in process_modules and gate(owner, "process", "import " + name):
                 return None
-            if top in native_modules and gate(owner, "native"):
+            if top in native_modules and gate(owner, "native", "import " + name):
                 return None
             if name in sealed or top in sealed:
                 log("%s: import %s blocked" % (owner, name))
@@ -1259,7 +1517,9 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
                 return "MawGram sandbox: invalid code file name"
             if owner == UNKNOWN:
                 return "MawGram sandbox: compile from an unknown context is blocked"
-            allowed = own_source(owner, path) or inside(path, plugins_root + sep + "elyxplugins" + sep + norm(owner))
+            elyx_rest = [p for p in _split(path[_len(plugins_root):], sep) if p] if inside(path, plugins_root) else []
+            allowed = own_source(owner, path) or (_len(elyx_rest) > 1 and _lower(elyx_rest[0]) == "elyxplugins"
+                                                  and elyx_rest[1] == norm(owner))
             for root in own_paths(owner):
                 if inside(path, root):
                     allowed = True
@@ -1278,9 +1538,9 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             if _type(name) is not _str:
                 return "import:MawGram sandbox: invalid module name"
             top = _split(name, ".")[0]
-            if top in process_modules and gate(owner, "process"):
+            if top in process_modules and gate(owner, "process", "import " + name):
                 return None
-            if top in native_modules and gate(owner, "native"):
+            if top in native_modules and gate(owner, "native", "import " + name):
                 return None
             if name in sealed or top in sealed:
                 return "import:MawGram sandbox: module %s is not available to plugins" % name
@@ -1292,7 +1552,8 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
                     for root in read_roots:
                         if inside(path, root):
                             trusted = True
-                if not trusted and gate(owner, "native"):
+                if not trusted and gate(owner, "native", "import " + name
+                                        + ((" from \"" + path + "\"") if path else "")):
                     trusted = True
                 if not trusted:
                     log("%s: native module %s blocked" % (owner, name))
@@ -1333,14 +1594,14 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             if (_sw(event, "_winapi.") or _sw(event, "msvcrt.")) and extra_rule(owner, "process") == "allow" \
                     and guard_level[0] >= 1:
                 return None
-            if gate(owner, "native"):
+            if gate(owner, "native", call_code(event, args)):
                 return None
             log("%s: %s blocked" % (owner, event))
             journal_block(owner, "native:" + event)
             toast(owner, "native")
             return "MawGram sandbox: native access is blocked"
         if event in process_events:
-            if gate(owner, "process"):
+            if gate(owner, "process", call_code(event, args)):
                 return None
             log("%s: %s blocked" % (owner, event))
             journal_block(owner, "process:" + event)
@@ -1361,6 +1622,8 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             name = text_of(args[0]) if args else None
             if name is None:
                 return None if (args and args[0] is None) else "MawGram sandbox: invalid host"
+            if is_loopback(_lower(_strip(_strip(name), "[]"))):
+                return None
             return check_net(owner, name)
         if event == "socket.getnameinfo":
             return check_net(owner, address_host(args[0]) or "") if args else None
@@ -1400,6 +1663,8 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
                 name = address_host(address)
                 if name is None:
                     return "MawGram sandbox: invalid address"
+                if is_loopback(_lower(_strip(_strip(name), "[]"))) and address[1] in _dget(own_ports, owner, ()):
+                    return None
                 udp = False
                 try:
                     udp = (_sock_type(args[0]) & 0xF) == _SOCK_DGRAM
@@ -1452,6 +1717,68 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
                 return "true"
             if method == "level":
                 return "%d" % guard_level[0]
+            if method == "perm_info":
+                declared = declared_perms(first)
+                items = []
+                for key in perm_keys:
+                    rule = extra_rule(first, "p:" + key) or ""
+                    state = perm_state(first, key) or "ask"
+                    _append(items, "{\"key\":%s,\"rule\":%s,\"state\":%s,\"declared\":%s}" % (
+                        escape(key), escape(rule), escape(state), "true" if key in declared else "false"))
+                return ("{\"level\":%d,\"perms\":[" % plugin_level(first)) + _join(",", items) + "]}"
+            if method == "seed_declared":
+                marker = _dget(extra_rules, "", {})
+                if _dget(marker, "declared") == "allow":
+                    return "false"
+                for plugin_id in _split(first or "", "\n"):
+                    if plugin_id:
+                        extra_rules.setdefault(plugin_id, {})["declared"] = "allow"
+                extra_rules.setdefault("", {})["declared"] = "allow"
+                save_state()
+                return "true"
+            if method == "seed_existing":
+                # Plugins installed before the permissions appeared were never
+                # asked about them, so they keep what they could do already.
+                marker = extra_rules.setdefault("", {})
+                if _dget(marker, "existing") == "allow":
+                    return "false"
+                for plugin_id in _split(first or "", "\n"):
+                    if plugin_id:
+                        bucket = extra_rules.setdefault(plugin_id, {})
+                        for key in perm_keys:
+                            if key != "native":
+                                bucket.setdefault("p:" + key, "allow")
+                marker["existing"] = "allow"
+                save_state()
+                return "true"
+            if method == "forget":
+                for bucket in (extra_rules, net_rules, paths_allowed, plugin_levels):
+                    _dpop(bucket, first, None)
+                save_state()
+                return "true"
+            if method == "consent":
+                bucket = extra_rules.setdefault(first, {})
+                granted = [k for k in _split(second or "", ",") if k in perm_keys]
+                shown = _split(third or "", ",")
+                for key in perm_keys:
+                    if key in granted:
+                        bucket["p:" + key] = "allow"
+                    elif key in shown:
+                        _dpop(bucket, "p:" + key, None)
+                _dpop(bucket, "declared", None)
+                save_state()
+                return "true"
+            if method == "set_plugin_level":
+                try:
+                    value = max(0, min(2, _int(second)))
+                except _Err:
+                    return "false"
+                if value == 1:
+                    _dpop(plugin_levels, first, None)
+                else:
+                    _dset(plugin_levels, first, value)
+                save_state()
+                return "true"
             if method == "extra_allowed":
                 return "true" if _dget(_dget(extra_rules, first, {}), second) == "allow" else "false"
             if method == "journal":
@@ -1509,7 +1836,10 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
                     changed = True
                 elif second == "all":
                     changed = (_bool(_dpop(net_rules, first, None)) | _bool(_dpop(paths_allowed, first, None))
-                               | _bool(_dpop(extra_rules, first, None)))
+                               | _bool(_dpop(extra_rules, first, None))
+                               | (_dpop(plugin_levels, first, None) is not None))
+                    for key in perm_keys:
+                        _sdiscard(perm_once, first + "\x00" + key)
                     _dpop(journal, first, None)
                     _dpop(allowed_ips, first, None)
                 if changed:
@@ -1846,7 +2176,7 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             (text("net_once"), "once", -3),
             (text("net_always"), "always", -4),
             (text("leak_disable"), "disable", -2),
-        ), "")
+        ), "", True, "send(" + code_value(target) + ", <" + category + ">)")
         if stamp in leak_once or _dget(_dget(net_rules, owner, {}), "leak:" + key) == "allow":
             _sdiscard(leak_once, stamp)
             return None
@@ -1933,7 +2263,7 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             return "msg_send"
         return None
 
-    def wrap_native(name, target_of, path_index=None):
+    def wrap_native(name, target_of, path_index=None, write_index=None):
         original = getattr(native, name, None) if native is not None else None
         if original is None:
             return
@@ -1942,12 +2272,22 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
             owner = owner_now()
             if owner != "":
                 kind = message_kind(name, args)
+                need = "messages.send" if kind is not None else (
+                    raw_perm(tl_name(name, args)) if name in ("send_request", "send_raw_request") else None)
+                method = tl_name(name, args) if name in ("send_request", "send_raw_request") else ""
+                code = (name + "(" + method + ")") if method else call_code(name, args[:2])
+                if need is not None and not perm_check(owner, need, True, True, None, code):
+                    raise _PermErr("MawGram sandbox: permission %s is not granted" % need)
                 if kind is not None and extra_rule(owner, kind) == "deny":
                     journal_block(owner, kind)
                     toast(owner, kind + "_off")
                     raise _PermErr("MawGram sandbox: this action is disabled for the plugin")
                 if path_index is not None and _len(args) > path_index and _type(args[path_index]) is _str:
                     verdict = deny_path(owner, args[path_index], False, False)
+                    if verdict:
+                        raise _PermErr(verdict)
+                if write_index is not None and _len(args) > write_index and _type(args[write_index]) is _str                         and args[write_index] != "":
+                    verdict = deny_path(owner, args[write_index], True, False)
                     if verdict:
                         raise _PermErr(verdict)
                 verdict = leak_check(owner, _list(args), target_of(args))
@@ -1960,14 +2300,16 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
         except _Err:
             pass
 
-    def wrap_extra(name, key):
+    def wrap_extra(name, key, perm=None):
         original = getattr(native, name, None) if native is not None else None
         if original is None:
             return
 
         def wrapper(*args):
             owner = owner_now()
-            if owner != "" and extra_rule(owner, key) == "deny":
+            if owner != "" and (extra_rule(owner, key) == "deny"
+                                or (perm is not None and not perm_check(owner, perm, True, True, None,
+                                                                        call_code(name, args)))):
                 journal_block(owner, key)
                 return None
             return original(*args)
@@ -1986,6 +2328,28 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
         for method in ("send", "sendall", "write"):
             wrap_send(_ssl_module.SSLSocket, method)
         wrap_send(_ssl_module.SSLObject, "write", lambda obj: obj)
+        _sock_listen = _sock_module.socket.listen
+        _sock_name = _socket.socket.getsockname
+
+        def listen_wrapper(sock, *args):
+            result = _sock_listen(sock, *args)
+            try:
+                owner = owner_now()
+                address = _sock_name(sock)
+                if owner and owner != UNKNOWN and _type(address) is _tuple and _len(address) >= 2 \
+                        and _type(address[1]) is _int and is_loopback(_lower(text_of(address[0]) or "")):
+                    with mutex:
+                        ports = _dget(own_ports, owner)
+                        if ports is None:
+                            ports = _set()
+                            _dset(own_ports, owner, ports)
+                        ports.add(address[1])
+            except _Err:
+                pass
+            return result
+
+        listen_wrapper.__name__ = "listen"
+        _sock_module.socket.listen = listen_wrapper
     except _Err:
         pass
 
@@ -2031,8 +2395,26 @@ def install(host, plugins_dir, settings_dir, files_dir, deps_dir, interactive=Tr
                                ("send_raw_request", None), ("send_media", 2)):
         wrap_native(native_name, tg_target, index)
     wrap_extra("copy", "clipboard")
-    wrap_extra("open_url", "links")
+    wrap_extra("open_url", "links", "intents")
     wrap_extra("toast", "notify")
+    for native_name, index, out in (("media_info", 0, 1), ("install_file", 0, None), ("video_frame", 0, 2),
+                                    ("audio_play", 1, None)):
+        wrap_native(native_name, tg_target, index, out)
+    for native_name in ("dialogs_list", "compose_get", "compose_info", "compose_cursor", "peer_info", "get_history",
+                        "dialog_filters", "message_info", "compose_reply", "download_document", "document_progress", "document_state", "player_playlist", "player_state"):
+        wrap_extra(native_name, "messages.read", "messages.read")
+    wrap_extra("select_dialog_filter", "hooks", "hooks")
+    wrap_extra("media_view_action", "hooks", "hooks")
+    wrap_extra("mention_results", "hooks", "hooks")
+    wrap_extra("compose_set", "msg_send", "messages.send")
+    wrap_extra("compose_edit", "msg_send", "messages.send")
+    try:
+        host._exd_perm = lambda plugin_id, key, prompt=False, code=None: perm_check(
+            plugin_id, key, prompt, False, None, code)
+        host._exd_perm_state = perm_state
+        host._exd_query = query
+    except _Err:
+        pass
 
     # Register
     if native is not None and hasattr(native, "sbx_install"):

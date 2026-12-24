@@ -16,6 +16,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "extera/extera_streamer.h"
 #include "extera/extera_plugins.h"
 #include "extera/maw_bass_sounds.h"
+#include "extera/maw_ghost.h"
 
 #include "ui/widgets/checkbox.h"
 
@@ -347,25 +348,26 @@ Application::Application()
 				ghostSent->remove(session);
 				ghostPolled->remove(session);
 			});
-			session->data().newItemAdded(
-			) | rpl::filter([](not_null<HistoryItem*> item) {
-				return item->out() && item->isRegular();
-			}) | rpl::on_next([=](not_null<HistoryItem*> item) {
+			const auto sent = [=](not_null<HistoryItem*> item) {
 				ghostOnline->emplace(session);
 				if (Extera::GhostOffline()) {
 					session->api().request(MTPaccount_UpdateStatus(
 						MTP_bool(true)
 					)).send();
 				}
-				if (Extera::GhostRead() && Extera::GhostReadAfterAction()) {
-					const auto history = item->history();
-					if (const auto topic = item->topic()) {
-						Extera::AllowGhostRead(history->peer->id.value);
-						topic->readTillEnd();
-					} else {
-						Extera::AllowGhostRead(history->peer->id.value);
-						history->owner().histories().readInbox(history);
-					}
+				Maw::Ghost::ReadAfterSending(item);
+			};
+			session->data().newItemAdded(
+			) | rpl::filter([](not_null<HistoryItem*> item) {
+				return item->out() && item->isRegular();
+			}) | rpl::on_next(sent, session->lifetime());
+
+			// A message sent from here gets its server id only later.
+			session->data().itemIdChanged(
+			) | rpl::on_next([=](const Data::Session::IdChange &change) {
+				const auto item = session->data().message(change.newId);
+				if (item && item->out() && item->isRegular()) {
+					sent(item);
 				}
 			}, session->lifetime());
 		}, _lifetime);
@@ -416,6 +418,7 @@ Application::Application()
 	QObject::connect(
 		qApp,
 		&QGuiApplication::applicationStateChanged,
+		this,
 		[=](Qt::ApplicationState state) {
 			Extera::Plugins::NotifyAppEvent(
 				(state == Qt::ApplicationActive)
@@ -985,6 +988,12 @@ bool Application::isActiveForTrayMenu() const {
 			const std::unique_ptr<Window::Controller> &controller) {
 		return controller->widget()->isActiveForTrayMenu();
 	});
+}
+
+bool Application::exdMediaViewVisible() const {
+	return _mediaView
+		&& !_mediaView->isHidden()
+		&& !_mediaView->isMinimized();
 }
 
 bool Application::hideMediaView() {

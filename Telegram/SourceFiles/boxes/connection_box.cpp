@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/connection_box.h"
 
 #include "extera/extera_ws_proxy.h"
+#include "extera/extera_plugins.h"
 
 #include "base/call_delayed.h"
 #include "base/qt/qt_key_modifiers.h"
@@ -2601,6 +2602,11 @@ void ProxiesBoxController::refreshChecker(Item &item) {
 object_ptr<Ui::BoxContent> ProxiesBoxController::CreateOwningBox(
 		not_null<Main::Account*> account,
 		const QString &highlightId) {
+	[[maybe_unused]] const auto screenHook
+		= Extera::Plugins::InterceptClientEvent(
+			u"screen_open"_q,
+			nullptr,
+			QJsonObject{ { u"screen"_q, u"proxies"_q } });
 	auto controller = std::make_unique<ProxiesBoxController>(account);
 	auto box = controller->create(highlightId);
 	Ui::AttachAsChild(box, std::move(controller));
