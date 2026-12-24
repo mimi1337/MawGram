@@ -65,6 +65,9 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path 'Telegram\build\target') { Remove-Item 'Telegram\build\target' }
+          # PowerShell 7 on the runner cannot run Expand-Archive from the tdesktop
+          # prepare script (ZipFileExtensions overload), use Windows PowerShell 5.1.
+          $env:PATH = 'C:\Windows\System32\WindowsPowerShell\v1.0;' + $env:PATH
           cmd /c "call Telegram\build\prepare\win.bat > prepare.log 2>&1"
           $rc = $LASTEXITCODE
           if ($rc -ne 0 -and (Test-Path prepare.log)) {
