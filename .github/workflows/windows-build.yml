@@ -16,6 +16,7 @@ on:
 permissions:
   contents: write
   actions: read
+  issues: write
 
 jobs:
   build-windows:
@@ -127,6 +128,35 @@ jobs:
           }
           Compress-Archive -Path 'dist/*' -DestinationPath 'dist/MawGram-win64.zip' -CompressionLevel Optimal
           Get-ChildItem dist | Select-Object Name,Length
+
+      - name: Report failure log
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $blocks = @()
+          foreach ($f in @('prepare.log', 'build.log')) {
+            if (Test-Path $f) {
+              $lines = Get-Content $f
+              for ($i = 0; $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -match 'error:|error C[0-9]|error LNK|fatal error|CMake Error|FullyQualifiedErrorId') {
+                  $start = [Math]::Max(0, $i - 5)
+                  $end = [Math]::Min($lines.Count - 1, $i + 3)
+                  $blocks += ($lines[$start..$end] -join "`n")
+                  if ($blocks.Count -ge 6) { break }
+                }
+              }
+            }
+          }
+          $tail = ''
+          foreach ($f in @('prepare.log', 'build.log')) {
+            if (Test-Path $f) { $tail += "`n=== $f tail ===`n" + ((Get-Content $f -Tail 120) -join "`n") }
+          }
+          $body = "Run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID`n`n## Error context`n" + ($blocks -join "`n----`n") + "`n`n## Tail`n" + $tail
+          if ($body.Length -gt 60000) { $body = $body.Substring(0, 60000) }
+          Set-Content -Path body.txt -Value $body -Encoding utf8
+          gh issue create --repo $env:GITHUB_REPOSITORY --title "CI windows failure $env:GITHUB_RUN_ID" --body-file body.txt
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
