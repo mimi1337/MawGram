@@ -70,7 +70,18 @@ jobs:
           $env:PATH = 'C:\Windows\System32\WindowsPowerShell\v1.0;' + $env:PATH
           # PowerShell 7 on the runner cannot run Expand-Archive of the prepare
           # script, extract the same jom.zip with bsdtar instead.
-          python -c "import pathlib; p = pathlib.Path('Telegram/build/prepare/prepare.py'); s = p.read_text(); s = s.replace('powershell -Command \"Expand-Archive ./jom.zip\"', 'tar -xf ./jom.zip'); p.write_text(s)"
+          @'
+          import pathlib, sys
+          p = pathlib.Path("Telegram/build/prepare/prepare.py")
+          s = p.read_text()
+          old = 'powershell -Command "Expand-Archive ./jom.zip"'
+          if old not in s:
+            print("jom command not found in prepare.py"); sys.exit(1)
+          p.write_text(s.replace(old, "tar -xf ./jom.zip"))
+          print("prepare.py patched for bsdtar")
+          '@ | Set-Content -Path patch-prepare.py -Encoding ascii
+          python patch-prepare.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           cmd /c "call Telegram\build\prepare\win.bat > prepare.log 2>&1"
           $rc = $LASTEXITCODE
           if ($rc -ne 0 -and (Test-Path prepare.log)) {

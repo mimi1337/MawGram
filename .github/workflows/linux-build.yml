@@ -140,11 +140,14 @@ jobs:
           {
             echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
+            echo '## Disk'
+            df -h . || true
+            echo
             echo '## Error context'
-            grep -a -B5 -A3 -m 6 -E 'error:|error C[0-9]|error LNK|CMake Error' build.log 2>/dev/null || true
+            grep -a -B5 -A3 -m 6 -E 'error:|error C[0-9]|error LNK|CMake Error|No space left|Killed|out of memory' build.log 2>/dev/null || true
             echo
             echo '## Tail'
-            tail -n 120 build.log 2>/dev/null || true
+            tail -n 300 build.log 2>/dev/null || true
           } > body.md
           head -c 60000 body.md > body2.md
           gh issue create --repo "$GITHUB_REPOSITORY" --title "CI linux failure $GITHUB_RUN_ID" --body-file body2.md
