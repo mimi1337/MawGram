@@ -82,8 +82,10 @@ jobs:
           '@ | Set-Content -Path patch-prepare.py -Encoding ascii
           python patch-prepare.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          $env:PYTHONUNBUFFERED = '1'
           cmd /c "call Telegram\build\prepare\win.bat > prepare.log 2>&1"
           $rc = $LASTEXITCODE
+          "prepare exit code: $rc" | Out-File -Append -Encoding utf8 prepare.log
           if ($rc -ne 0 -and (Test-Path prepare.log)) {
             "::error::prepare failed with exit code $rc"
             Get-Content prepare.log |
@@ -153,11 +155,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $blocks = @()
+          if (Test-Path prepare.log) { "## prepare summary`n" + ((Get-Content prepare.log | Select-String -Pattern 'FAILED|exit code|Traceback|Exception|error' | Select-Object -Last 25) -join "`n") | Add-Content -Path summary.txt }
           foreach ($f in @('prepare.log', 'build.log')) {
             if (Test-Path $f) {
               $lines = Get-Content $f
               for ($i = 0; $i -lt $lines.Count; $i++) {
-                if ($lines[$i] -match 'error:|error C[0-9]|error LNK|fatal error|CMake Error|FullyQualifiedErrorId') {
+                if ($lines[$i] -match 'error:|error C[0-9]|error LNK|fatal error|CMake Error|FullyQualifiedErrorId|FAILED|Traceback') {
                   $start = [Math]::Max(0, $i - 5)
                   $end = [Math]::Min($lines.Count - 1, $i + 3)
                   $blocks += ($lines[$start..$end] -join "`n")
@@ -168,9 +171,10 @@ jobs:
           }
           $tail = ''
           foreach ($f in @('prepare.log', 'build.log')) {
-            if (Test-Path $f) { $tail += "`n=== $f tail ===`n" + ((Get-Content $f -Tail 120) -join "`n") }
+            if (Test-Path $f) { $tail += "`n=== $f tail ===`n" + ((Get-Content $f -Tail 300) -join "`n") }
           }
-          $body = "Run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID`n`n## Error context`n" + ($blocks -join "`n----`n") + "`n`n## Tail`n" + $tail
+          $summary = if (Test-Path summary.txt) { Get-Content summary.txt -Raw } else { '' }
+          $body = "Run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID`n`n" + $summary + "`n## Error context`n" + ($blocks -join "`n----`n") + "`n`n## Tail`n" + $tail
           if ($body.Length -gt 60000) { $body = $body.Substring(0, 60000) }
           Set-Content -Path body.txt -Value $body -Encoding utf8
           gh issue create --repo $env:GITHUB_REPOSITORY --title "CI windows failure $env:GITHUB_RUN_ID" --body-file body.txt
