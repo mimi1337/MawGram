@@ -107,13 +107,15 @@ jobs:
               # The published builder image ships Boost headers without the
               # regex library configure.sh needs, so build it from source.
               if ! ls /usr/local/lib*/libboost_regex* >/dev/null 2>&1; then
-                BV=$(sed -n "s/.*#define BOOST_LIB_VERSION \"\(.*\)\"/\1/p" /usr/local/include/boost/version.hpp | tr "_" ".")
-                echo "Building boost_regex $BV"
-                curl -sSL "https://archives.boost.io/release/$BV/source/boost_$(echo $BV | tr "." "_").tar.gz" | tar -xz -C /tmp
-                cd /tmp/boost_*
+                BVN=$(sed -n "s/.*#define BOOST_VERSION \([0-9]*\)/\1/p" /usr/local/include/boost/version.hpp | head -1)
+                BVM="$((BVN/100000)).$(((BVN/100)%1000)).$((BVN%100))"
+                echo "Building boost_regex $BVM"
+                curl -sSL "https://archives.boost.io/release/$BVM/source/boost_$(echo $BVM | tr "." "_").tar.gz" -o /tmp/boost.tar.gz
+                mkdir -p /tmp/boostsrc && tar -xzf /tmp/boost.tar.gz -C /tmp/boostsrc
+                cd /tmp/boostsrc/boost_*
                 ./bootstrap.sh --prefix=/usr/local --with-libraries=regex > /dev/null
                 ./b2 -j$(nproc) install > /dev/null
-                cd / && rm -rf /tmp/boost_*
+                cd / && rm -rf /tmp/boostsrc /tmp/boost.tar.gz
               fi
               cd /usr/src/tdesktop/Telegram
               ./configure.sh \

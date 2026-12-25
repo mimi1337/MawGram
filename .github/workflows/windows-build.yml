@@ -70,6 +70,27 @@ jobs:
           $env:PATH = 'C:\Windows\System32\WindowsPowerShell\v1.0;' + $env:PATH
           # PowerShell 7 on the runner cannot run Expand-Archive of the prepare
           # script, extract the same jom.zip with bsdtar instead.
+          # jom is only unpacked by the prepare script through Expand-Archive,
+          # which the runner's PowerShell 7 cannot run, and its PATH entry is
+          # ThirdParty/jom, so place jom there ourselves and make the stage a
+          # plain check of that file.
+          Invoke-WebRequest -Uri 'https://master.qt.io/official_releases/jom/jom_1_1_3.zip' -OutFile jom.zip
+          New-Item -ItemType Directory -Force -Path 'ThirdParty\jom-extract' | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf jom.zip -C 'ThirdParty\jom-extract'
+          if (Test-Path 'ThirdParty\jom-extract\jom\jom.exe') {
+            Move-Item 'ThirdParty\jom-extract\jom' 'ThirdParty\jom' -Force
+          } else {
+            $exe = Get-ChildItem 'ThirdParty\jom-extract' -Recurse -Filter 'jom.exe' | Select-Object -First 1
+            if ($null -eq $exe) {
+              "::error::jom.exe not found in jom.zip"
+              Get-ChildItem 'ThirdParty\jom-extract' -Recurse | Select-Object -First 20 FullName
+              exit 1
+            }
+            New-Item -ItemType Directory -Force -Path 'ThirdParty\jom' | Out-Null
+            Copy-Item $exe.FullName 'ThirdParty\jom\jom.exe'
+          }
+          Remove-Item 'ThirdParty\jom-extract' -Recurse -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path 'ThirdParty\jom\jom.exe')) { "::error::ThirdParty/jom/jom.exe missing"; exit 1 }
           @'
           import pathlib, sys
           p = pathlib.Path("Telegram/build/prepare/prepare.py")
@@ -77,8 +98,9 @@ jobs:
           old = 'powershell -Command "Expand-Archive ./jom.zip"'
           if old not in s:
             print("jom command not found in prepare.py"); sys.exit(1)
-          p.write_text(s.replace(old, "tar -xf ./jom.zip"))
-          print("prepare.py patched for bsdtar")
+          s = s.replace(old, "if not exist jom\\jom.exe exit /b 1")
+          p.write_text(s)
+          print("prepare.py patched: jom stage only verifies the binary")
           '@ | Set-Content -Path patch-prepare.py -Encoding ascii
           python patch-prepare.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
