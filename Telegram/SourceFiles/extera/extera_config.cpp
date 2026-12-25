@@ -483,10 +483,15 @@ void Config::load() {
 			u"typing"_q,
 			u"offline"_q,
 		};
-		const auto migratedBefore = launchedBefore
-			|| ranges::any_of(keys, [&](const QString &key) {
-				return _values.contains(u"ghost_"_q + key);
-			});
+		auto migratedBefore = launchedBefore;
+		if (!migratedBefore) {
+			for (const auto &key : keys) {
+				if (_values.contains(u"ghost_"_q + key)) {
+					migratedBefore = true;
+					break;
+				}
+			}
+		}
 		if (!migratedBefore) {
 			const auto ghost = features && old(u"ayu_ghost"_q, false);
 			for (const auto &key : keys) {

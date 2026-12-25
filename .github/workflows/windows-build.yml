@@ -1,14 +1,15 @@
 name: Windows Build
 
-# Builds MawGram for Windows x64 with MSVC (Qt6 is linked statically, so the
-# result is a self-contained MawGram.exe plus python/ and modules/ folders).
-# Manual start only:
-#   gh workflow run windows-build.yml --ref <branch>
+# Builds MawGram for Windows x64 with MSVC. Qt6 is linked statically, so the
+# result is a self-contained MawGram.exe plus python/ and modules/ folders.
+# The repository is checked out into a subfolder, because the tdesktop prepare
+# script keeps Libraries, ThirdParty and its cache at the parent of the checkout.
+# Manual start: gh workflow run windows-build.yml --ref <branch>
+# From a branch without the workflow on the default branch: change the trigger
+# file .github/win-build-trigger and push.
 
 on:
   workflow_dispatch:
-  # workflow_dispatch only sees workflows registered on the default branch,
-  # so this branch can start the build by touching the trigger file below.
   push:
     paths:
       - '.github/win-build-trigger'
@@ -36,6 +37,7 @@ jobs:
       - name: Checkout MawGram with submodules
         uses: actions/checkout@v4
         with:
+          path: tdesktop
           submodules: recursive
           fetch-depth: 1
 
@@ -64,15 +66,9 @@ jobs:
       - name: Prepare libraries (Qt6, ffmpeg, openssl, zlib)
         shell: pwsh
         run: |
-          if (Test-Path 'Telegram\build\target') { Remove-Item 'Telegram\build\target' }
-          # PowerShell 7 on the runner cannot run Expand-Archive from the tdesktop
-          # prepare script (ZipFileExtensions overload), use Windows PowerShell 5.1.
-          $env:PATH = 'C:\Windows\System32\WindowsPowerShell\v1.0;' + $env:PATH
-          # PowerShell 7 on the runner cannot run Expand-Archive of the prepare
-          # script, extract the same jom.zip with bsdtar instead.
           # jom is only unpacked by the prepare script through Expand-Archive,
-          # which the runner's PowerShell 7 cannot run, so unpack it here into
-          # jomextra/ and let the patched stage copy it to ThirdParty/jom.
+          # which the runner's PowerShell 7 cannot run, so unpack it here and
+          # let the patched stage copy it into ThirdParty/jom.
           Invoke-WebRequest -Uri 'https://master.qt.io/official_releases/jom/jom_1_1_3.zip' -OutFile jom.zip
           Remove-Item -Recurse -Force jomextra -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path jomextra | Out-Null
@@ -85,7 +81,7 @@ jobs:
           Remove-Item jom.zip -Force
           @'
           import pathlib, sys
-          p = pathlib.Path("Telegram/build/prepare/prepare.py")
+          p = pathlib.Path("tdesktop/Telegram/build/prepare/prepare.py")
           s = p.read_text()
           old = 'powershell -Command "Expand-Archive ./jom.zip"'
           if old not in s:
@@ -96,17 +92,15 @@ jobs:
           python patch-prepare.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $env:PYTHONUNBUFFERED = '1'
-          cmd /c "call Telegram\build\prepare\win.bat > prepare.log 2>&1"
+          cmd /c "call tdesktop\Telegram\build\prepare\win.bat > prepare.log 2>&1"
           $rc = $LASTEXITCODE
           "prepare exit code: $rc" | Out-File -Append -Encoding utf8 prepare.log
           if ($rc -ne 0 -and (Test-Path prepare.log)) {
             "::error::prepare failed with exit code $rc"
             Get-Content prepare.log |
-              Select-String -Pattern 'error|Error|FAILED|fatal' |
+              Select-String -Pattern 'FAILED|error C[0-9]|fatal error|Traceback|Exception' |
               Select-Object -First 12 |
               ForEach-Object { "::error::" + ($_.Line.Trim() -replace '\r','') }
-            Get-Content prepare.log -Tail 20 |
-              ForEach-Object { "::error::" + ($_ -replace '\r','') }
           }
           exit $rc
 
@@ -123,14 +117,14 @@ jobs:
       - name: Configure MawGram
         shell: cmd
         run: |
-          cd Telegram
+          cd tdesktop\Telegram
           call configure.bat x64 -DDESKTOP_APP_USE_PACKAGED=OFF -DTDESKTOP_API_TEST=ON -DDESKTOP_APP_DISABLE_CRASH_REPORTS=ON -DDESKTOP_APP_DISABLE_AUTOUPDATE=ON
           if errorlevel 1 exit /b 1
 
       - name: Compile MawGram (Release)
         shell: pwsh
         run: |
-          cmd /c "cmake --build out --config Release --target Telegram -- /m /verbosity:minimal > build.log 2>&1"
+          cmd /c "cmake --build tdesktop\out --config Release --target Telegram -- /m /verbosity:minimal > build.log 2>&1"
           $rc = $LASTEXITCODE
           if ($rc -ne 0 -and (Test-Path build.log)) {
             "::error::compilation failed with exit code $rc"
@@ -138,11 +132,8 @@ jobs:
               Select-String -Pattern ': error|error C[0-9]+|error LNK|fatal error' |
               Select-Object -First 15 |
               ForEach-Object { "::error::" + ($_.Line.Trim() -replace '\r','') }
-            Get-Content build.log -Tail 20 |
-              ForEach-Object { "::error::" + ($_ -replace '\r','') }
-            exit $rc
           }
-          if (-not (Test-Path 'out\Release\MawGram.exe')) {
+          if (-not (Test-Path 'tdesktop\out\Release\MawGram.exe')) {
             "::error::MawGram.exe was not produced"
             exit 1
           }
@@ -151,7 +142,7 @@ jobs:
       - name: Package MawGram-win64.zip
         shell: pwsh
         run: |
-          $src = "out/Release"
+          $src = "tdesktop/out/Release"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "$src/MawGram.exe" dist/
           Get-ChildItem "$src/*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination dist/
@@ -168,12 +159,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $blocks = @()
-          if (Test-Path prepare.log) { "## prepare summary`n" + ((Get-Content prepare.log | Select-String -Pattern 'FAILED|exit code|Traceback|Exception|error' | Select-Object -Last 25) -join "`n") | Add-Content -Path summary.txt }
           foreach ($f in @('prepare.log', 'build.log')) {
             if (Test-Path $f) {
               $lines = Get-Content $f
               for ($i = 0; $i -lt $lines.Count; $i++) {
-                if ($lines[$i] -match 'error:|error C[0-9]|error LNK|fatal error|CMake Error|FullyQualifiedErrorId|FAILED|Traceback') {
+                if ($lines[$i] -match 'error:|error C[0-9]|error LNK|fatal error|CMake Error|FAILED|Traceback|not found') {
                   $start = [Math]::Max(0, $i - 5)
                   $end = [Math]::Min($lines.Count - 1, $i + 3)
                   $blocks += ($lines[$start..$end] -join "`n")
@@ -184,10 +174,9 @@ jobs:
           }
           $tail = ''
           foreach ($f in @('prepare.log', 'build.log')) {
-            if (Test-Path $f) { $tail += "`n=== $f tail ===`n" + ((Get-Content $f -Tail 300) -join "`n") }
+            if (Test-Path $f) { $tail += "`n=== $f tail ===`n" + ((Get-Content $f -Tail 250) -join "`n") }
           }
-          $summary = if (Test-Path summary.txt) { Get-Content summary.txt -Raw } else { '' }
-          $body = "Run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID`n`n" + $summary + "`n## Error context`n" + ($blocks -join "`n----`n") + "`n`n## Tail`n" + $tail
+          $body = "Run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID`n`n## Error context`n" + ($blocks -join "`n----`n") + "`n`n## Tail`n" + $tail
           if ($body.Length -gt 60000) { $body = $body.Substring(0, 60000) }
           Set-Content -Path body.txt -Value $body -Encoding utf8
           gh issue create --repo $env:GITHUB_REPOSITORY --title "CI windows failure $env:GITHUB_RUN_ID" --body-file body.txt
@@ -198,6 +187,6 @@ jobs:
           name: MawGram-win64
           path: |
             dist/MawGram-win64.zip
-            out/Release/MawGram.exe
+            tdesktop/out/Release/MawGram.exe
           retention-days: 14
           if-no-files-found: error
